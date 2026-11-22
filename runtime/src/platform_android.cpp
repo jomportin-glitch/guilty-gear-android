@@ -731,48 +731,53 @@ extern "C" JNIEXPORT jlong JNICALL Java_io_github_belmantegu_wonderrecomp_GameAc
     return jlong(nx::g_frame.load());
 }
 
-// BBTAG in-game menu, live settings/controls reload, slow-motion, and frame-step/rewind JNI bridge.
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeReloadConfig(JNIEnv*, jclass) {
-    reload_config_from_disk(false);
-    nx::plat::clear_touch_state();
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeSetMenuPaused(JNIEnv*, jclass, jboolean paused) {
-    if (paused) nx::plat::clear_touch_state();
-    nx::plat::set_menu_paused(paused != JNI_FALSE);
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeSetOverlaySuppressed(JNIEnv*, jclass, jboolean suppressed) {
-    nx::plat::set_touch_overlay_suppressed(suppressed != JNI_FALSE);
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeSetUserFramePaused(JNIEnv*, jclass, jboolean paused) {
-    nx::plat::set_user_frame_paused(paused != JNI_FALSE);
-}
-extern "C" JNIEXPORT jboolean JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeIsUserFramePaused(JNIEnv*, jclass) {
-    return nx::plat::user_frame_paused() ? JNI_TRUE : JNI_FALSE;
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeFrameStep(JNIEnv*, jclass) {
-    nx::plat::request_frame_step();
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeFrameRewind(JNIEnv*, jclass) {
-    nx::plat::request_frame_rewind();
-}
-extern "C" JNIEXPORT jint JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeGetRewindOffset(JNIEnv*, jclass) {
-    return jint(nx::plat::frame_rewind_offset());
-}
-extern "C" JNIEXPORT jint JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeGetHistoryCount(JNIEnv*, jclass) {
-    return jint(nx::plat::frame_history_count());
-}
-extern "C" JNIEXPORT jint JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeGetSpeedPct(JNIEnv*, jclass) {
-    return jint(nx::plat::game_speed_pct());
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeSetSpeedPct(JNIEnv*, jclass, jint pct) {
-    nx::plat::set_game_speed_pct(int(pct));
-}
-extern "C" JNIEXPORT jlong JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeGetFrameNumber(JNIEnv*, jclass) {
-    return jlong(nx::g_frame.load(std::memory_order_relaxed));
-}
-extern "C" JNIEXPORT void JNICALL Java_io_github_bbtagrecomp_GameActivity_nativeLeaveGame(JNIEnv*, jclass) {
-    nx::plat::leave_game();
-}
+// In-game menu, live settings/controls reload, slow-motion, and frame-step/rewind JNI bridge.
+#define NX_DEFINE_GAME_ACTIVITY_JNI(PKG)                                                                                  \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeReloadConfig(JNIEnv*, jclass) {                     \
+        reload_config_from_disk(false);                                                                                   \
+        nx::plat::clear_touch_state();                                                                                    \
+    }                                                                                                                     \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeSetMenuPaused(JNIEnv*, jclass, jboolean paused) {   \
+        if (paused) nx::plat::clear_touch_state();                                                                        \
+        nx::plat::set_menu_paused(paused != JNI_FALSE);                                                                   \
+    }                                                                                                                     \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeSetOverlaySuppressed(JNIEnv*, jclass, jboolean s) { \
+        nx::plat::set_touch_overlay_suppressed(s != JNI_FALSE);                                                           \
+    }                                                                                                                     \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeSetUserFramePaused(JNIEnv*, jclass, jboolean p) {   \
+        nx::plat::set_user_frame_paused(p != JNI_FALSE);                                                                  \
+    }                                                                                                                     \
+    extern "C" JNIEXPORT jboolean JNICALL Java_##PKG##_GameActivity_nativeIsUserFramePaused(JNIEnv*, jclass) {            \
+        return nx::plat::user_frame_paused() ? JNI_TRUE : JNI_FALSE;                                                      \
+    }                                                                                                                     \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeFrameStep(JNIEnv*, jclass) {                        \
+        nx::plat::request_frame_step();                                                                                   \
+    }                                                                                                                     \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeFrameRewind(JNIEnv*, jclass) {                      \
+        nx::plat::request_frame_rewind();                                                                                 \
+    }                                                                                                                     \
+    extern "C" JNIEXPORT jint JNICALL Java_##PKG##_GameActivity_nativeGetRewindOffset(JNIEnv*, jclass) {                  \
+        return jint(nx::plat::frame_rewind_offset());                                                                     \
+    }                                                                                                                     \
+    extern "C" JNIEXPORT jint JNICALL Java_##PKG##_GameActivity_nativeGetHistoryCount(JNIEnv*, jclass) {                  \
+        return jint(nx::plat::frame_history_count());                                                                     \
+    }                                                                                                                     \
+    extern "C" JNIEXPORT jint JNICALL Java_##PKG##_GameActivity_nativeGetSpeedPct(JNIEnv*, jclass) {                      \
+        return jint(nx::plat::game_speed_pct());                                                                          \
+    }                                                                                                                     \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeSetSpeedPct(JNIEnv*, jclass, jint pct) {            \
+        nx::plat::set_game_speed_pct(int(pct));                                                                           \
+    }                                                                                                                     \
+    extern "C" JNIEXPORT jlong JNICALL Java_##PKG##_GameActivity_nativeGetFrameNumber(JNIEnv*, jclass) {                  \
+        return jlong(nx::g_frame.load(std::memory_order_relaxed));                                                        \
+    }                                                                                                                     \
+    extern "C" JNIEXPORT void JNICALL Java_##PKG##_GameActivity_nativeLeaveGame(JNIEnv*, jclass) {                        \
+        nx::plat::leave_game();                                                                                           \
+    }
+
+NX_DEFINE_GAME_ACTIVITY_JNI(io_github_bbtagrecomp)
+NX_DEFINE_GAME_ACTIVITY_JNI(io_github_ggstrecomp)
+#undef NX_DEFINE_GAME_ACTIVITY_JNI
 
 extern "C" JNIEXPORT void ANativeActivity_onCreate(ANativeActivity* activity, void* saved, size_t size) {
     g_activity = activity;

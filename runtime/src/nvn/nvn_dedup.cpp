@@ -37,9 +37,9 @@ struct Front {
     uint64_t generation = 0;
     Entry entry;
 };
-Front g_front[1024];
+Front g_front[4096];
 uint64_t g_generation = 1;
-Front& front_of(const uint8_t* p) { return g_front[(uintptr_t(p) >> 4 ^ uintptr_t(p) >> 14) & 1023]; }
+Front& front_of(const uint8_t* p) { return g_front[(uintptr_t(p) >> 4 ^ uintptr_t(p) >> 16) & 4095]; }
 
 // NX_UPLOAD_STATS: bytes copied per kind, and of those the bytes equal to the last copy of the same address and size.
 struct KindStats {
@@ -60,6 +60,14 @@ void count_copy(const uint8_t* p, uint64_t size) {
     auto& last = g_last_hash[p];
     if (last.first == size && last.second == h) k.same += size;
     last = {size, h};
+    static int logged[kUploadKinds] = {};
+    const uint64_t f = g_frame.load(std::memory_order_relaxed);
+    if (f >= 1800 && size >= 16384 && g_upload_kind < kUploadKinds && logged[g_upload_kind] < 25) {
+        static const char* names[kUploadKinds] = {"other", "vertex", "index", "block"};
+        logged[g_upload_kind]++;
+        log("nvn upload sample (f%llu) %s: p=%p size=%llu KB", (unsigned long long)f, names[g_upload_kind],
+            (const void*)p, (unsigned long long)(size >> 10));
+    }
 }
 
 }  // namespace
@@ -81,7 +89,10 @@ Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t a
         f = {p, g_generation, it->second};
         e = &f.entry;
     }
-    if (e && e->size == size && e->padded == padded && e->upload.offset % align == 0) {
+    static const bool vert_tighten = !(std::getenv("NX_VERT_TIGHTEN") && std::getenv("NX_VERT_TIGHTEN")[0] == '0');
+    if (e && ((vert_tighten && g_upload_kind == kUploadVertex) ? (e->size >= size && e->padded >= padded)
+                                                               : (e->size == size && e->padded == padded)) &&
+        e->upload.offset % align == 0) {
         g_saved += padded;
         return e->upload;
     }

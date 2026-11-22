@@ -339,6 +339,16 @@ if(ANDROID AND (NX_GAME STREQUAL "bbtag" OR NX_GAME STREQUAL "bbtagimport"))
     target_link_options(bbtagimport PRIVATE -Wl,-z,max-page-size=16384)
 endif()
 
+# Guilty Gear -Strive- import on the phone (games/ggst/import, ImportActivity)
+if(ANDROID AND (NX_GAME STREQUAL "ggst" OR NX_GAME STREQUAL "ggstimport"))
+    add_library(ggstimport SHARED games/ggst/import/ggst_import_jni.cpp
+        "${NX_IMPORTER_DIR}/nximport.cpp" "${NX_IMPORTER_DIR}/nxcrypto.cpp")
+    target_include_directories(ggstimport PRIVATE "${NX_IMPORTER_DIR}" games/ggst/import runtime/include)
+    target_compile_options(ggstimport PRIVATE -O2 -fvisibility=hidden -march=armv8-a+crypto)
+    target_link_libraries(ggstimport PRIVATE log dl)
+    target_link_options(ggstimport PRIVATE -Wl,-z,max-page-size=16384)
+endif()
+
 
 if(NX_RELEASE)
     target_compile_definitions(${NX_GAME} PRIVATE NX_RELEASE)

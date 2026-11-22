@@ -644,4 +644,50 @@ uint64_t written_storage_bindings(const ShaderInfo* s) {
     return cache[s] = mask;
 }
 
+// Bindings (set 3, binding < 64) of storage images / storage texel buffers the shader actually writes:
+// OpImageWrite or OpImageTexelPointer (for atomics). Read-only StorageTexelBuffers do not need write-back.
+uint64_t written_image_bindings(const ShaderInfo* s) {
+    static std::mutex lock;
+    static std::map<const ShaderInfo*, uint64_t> cache;
+    std::lock_guard lk(lock);
+    if (auto it = cache.find(s); it != cache.end()) return it->second;
+    const std::vector<uint32_t>& in = s->spirv;
+    std::map<uint32_t, uint32_t> binding, dset, base, loaded_from;
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16, op = in[i] & 0xffff;
+        if (!len || i + len > in.size()) break;
+        const uint32_t* w = &in[i];
+        if (op == 71 && len >= 4 && w[2] == 33) binding[w[1]] = w[3];  // OpDecorate Binding
+        if (op == 71 && len >= 4 && w[2] == 34) dset[w[1]] = w[3];     // OpDecorate DescriptorSet
+        if (op == 59 && len >= 4) base[w[2]] = w[2];                    // OpVariable
+        if ((op == 65 || op == 66) && len >= 4 && base.count(w[3])) base[w[2]] = base[w[3]];  // AccessChain
+        if (op == 61 && len >= 4 && base.count(w[3])) loaded_from[w[2]] = base[w[3]];         // OpLoad
+        i += len;
+    }
+    uint64_t mask = 0;
+    auto mark_var = [&](uint32_t var) {
+        auto ds = dset.find(var);
+        if (ds != dset.end() && ds->second != 3) return;
+        auto b = binding.find(var);
+        if (b == binding.end()) mask = ~0ull;
+        else if (b->second < 64) mask |= 1ull << b->second;
+    };
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16, op = in[i] & 0xffff;
+        if (!len || i + len > in.size()) break;
+        const uint32_t* w = &in[i];
+        if (op == 99 && len >= 4) {  // OpImageWrite: w[1] is loaded image
+            auto it = loaded_from.find(w[1]);
+            if (it == loaded_from.end()) mask = ~0ull;
+            else mark_var(it->second);
+        } else if (op == 67 && len >= 5) {  // OpImageTexelPointer: w[3] is pointer to image variable
+            auto it = base.find(w[3]);
+            if (it == base.end()) mask = ~0ull;
+            else mark_var(it->second);
+        }
+        i += len;
+    }
+    return cache[s] = mask;
+}
+
 }  // namespace nx::nvn

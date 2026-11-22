@@ -80,6 +80,7 @@ struct Layout {
 };
 
 Layout compute(CPU& c, uint64_t builder) {
+    uint32_t target = uint32_t(driver(c, "nvnTextureBuilderGetTarget", {builder}));
     uint32_t format = uint32_t(driver(c, "nvnTextureBuilderGetFormat", {builder}));
     uint32_t width = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetWidth", {builder})));
     uint32_t height = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetHeight", {builder})));
@@ -89,6 +90,11 @@ Layout compute(CPU& c, uint64_t builder) {
     uint32_t stride = uint32_t(driver(c, "nvnTextureBuilderGetStride", {builder}));
     FormatInfo f = format_info(format);
     Layout l;
+    if (target == 10) {  // NVN_TEXTURE_TARGET_BUFFER: 1D linear elements
+        l.size = uint64_t(width) * f.bytes;
+        l.alignment = 0x100;
+        return l;
+    }
     if (stride) {  // linear (pitch) texture
         l.size = uint64_t(stride) * div_up(height, f.block_h) * depth;
         l.alignment = 0x100;

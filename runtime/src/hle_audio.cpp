@@ -455,12 +455,21 @@ void render_block_done(void* ctx) {
 void capture_device_sink(uint64_t proc) {  // proc: nn::audio::dsp::CommandListProcessor after Process
     // SDK 5.x has TargetSampleRate at +0x24 and uses the older command header (+4 size, +6 id, +0x10 enabled;
     // DownMix6chTo2ch = 13, DeviceSink = 15, name +0x14, buffers +0x118, inputs +0x120, indices +0x124).
-    // SDK 12/16 has TargetSampleRate at +0x28 (+4 enabled, +5 id, +6 size; DownMix = 17, DeviceSink = 19).
+    // SDK 12/16/18 use the modern command header (+4 enabled, +5 id, +6 size; DownMix = 17, DeviceSink = 19),
+    // though SDK 18 also has TargetSampleRate at +0x24. Detect header layout by probing the next command's magic.
     static const uint32_t rate_off =
         ldr_w0_offset("_ZNK2nn5audio3dsp20CommandListProcessor19GetTargetSampleRateEv", 0x28);
-    const bool old_cmd = rate_off == 0x24;
     uint64_t cmd = ld<uint64_t>(proc) + 0x20;  // the list header, then the commands (+8 is the cursor: at the end)
     uint32_t count = ld<uint32_t>(proc + 0x1c), samples = ld<uint32_t>(proc + 0x20), rate = ld<uint32_t>(proc + rate_off);
+    bool old_cmd = rate_off == 0x24;
+    if (count > 1 && ld<uint32_t>(cmd) == 0xcafebabe) {
+        int16_t step_new = ld<int16_t>(cmd + 6);
+        int16_t step_old = ld<int16_t>(cmd + 4);
+        if (step_new >= 0x10 && ld<uint32_t>(cmd + step_new) == 0xcafebabe)
+            old_cmd = false;
+        else if (step_old >= 0x10 && ld<uint32_t>(cmd + step_old) == 0xcafebabe)
+            old_cmd = true;
+    }
     uint32_t frames = rate == 48000 ? samples : kFrame;  // other rates: the upsampler's 48 kHz buffers
     bool downmixed = false;
     for (uint32_t i = 0; i < count && ld<uint32_t>(cmd) == 0xcafebabe; i++) {

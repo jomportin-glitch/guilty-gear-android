@@ -123,7 +123,10 @@ bool staging_candidate(uint64_t size) {
 // Room for one texture's upload: a staging buffer of its own when it is big (or the submit already is), else the ring.
 // NX_STAGING_RING=1: always the ring, as before (bisecting).
 Upload texture_stage(uint64_t size) {
-    static const bool ring_only = std::getenv("NX_STAGING_RING") != nullptr;
+    static const bool ring_only = [] {
+        const char* e = std::getenv("NX_STAGING_RING");
+        return e && e[0] != '0';
+    }();
     if (!ring_only && staging_candidate(size) && staging_wanted(size)) return staging_alloc(size);
     return upload_alloc(size, 16);
 }

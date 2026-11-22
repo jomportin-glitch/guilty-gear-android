@@ -117,10 +117,10 @@ T* get(uint64_t guest) {
         uint64_t guest = 0, generation = 0, mark = 0;
         T* object = nullptr;
     };
-    thread_local Entry cache[8];
+    thread_local Entry cache[256];
     ObjectsLock& ol = objects_lock();
     uint64_t gen = ol.generation.load(std::memory_order_acquire), mark = t_replay_mark;
-    Entry& e = cache[((guest >> 3) ^ (guest >> 11)) & 7];
+    Entry& e = cache[((guest >> 3) ^ (guest >> 11)) & 255];
     if (e.generation == gen && e.guest == guest && e.mark == mark) return e.object;
     T* p;
     {
@@ -192,9 +192,11 @@ struct GpuImage;  // the Vulkan side of a texture (nvn_vk.cpp)
 struct Texture : Object {
     uint32_t target = 0, format = 0, flags = 0, levels = 0, samples = 0, depth_stencil_mode = 0;
     uint32_t width = 0, height = 0, depth = 0, stride = 0;
-    uint64_t pool = 0, offset = 0, storage_size = 0;
+    uint32_t guest_width = 0, guest_height = 0;  // original unscaled dimensions for nvnTextureGetWidth/Height
+    uint64_t pool = 0, offset = 0, storage_size = 0, pool_avail = 0;
     uint64_t memory = 0, gpu = 0;
     bool uw = false;  // NX_ULTRAWIDE: a screen-sized render target whose width was widened (nvn_ultrawide.cpp)
+    float res_scale = 1.0f;  // NX_RENDER_RES downscale (e.g. 0.75 for 540p, 0.667 for 480p)
     uint32_t block_height_gobs = 0;  // packaged (BNTX) textures carry their own; 0: the layout's default
     uint8_t swizzle[4] = {2, 3, 4, 5};  // NVNtextureSwizzle per channel (0 zero, 1 one, 2 R, 3 G, 4 B, 5 A)
     // nvnTextureWriteTexels data not yet on the GPU (a glyph cache is filled this way): applied before the next use.
@@ -319,6 +321,7 @@ struct Cmd {
         BindMultisampleState,  // n: alpha to coverage enabled (nvn_state.cpp)
         CopyBufferToTexture, ClearTexture,  // nvn_copy.cpp (P5R's texture loads and clears)
         ResetCounter, RenderConditional,  // P5R's occlusion culling (nvn_occlusion.cpp)
+        BindSeparateTexture, BindSeparateSampler, ClearBuffer,  // UE4 separate bindings and buffer clear
     } op;
     uint32_t n = 0, mask = 0;
     uint64_t a[9] = {};  // textures (render targets: colors then depth), handles, GPU addresses, sizes, ...

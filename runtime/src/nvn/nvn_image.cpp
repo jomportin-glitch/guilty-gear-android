@@ -79,7 +79,7 @@ std::map<StorageKey, std::weak_ptr<GpuImage>> g_live_images;
 
 GpuImage* image_of(uint64_t guest) {
     Texture* t = get<Texture>(guest);
-    if (!t) return nullptr;
+    if (!t || t->target == 10) return nullptr;  // NVN_TEXTURE_TARGET_BUFFER is a texel buffer, not a VkImage
     if (t->image) return t->image.get();
     uint32_t swizzle = uint32_t(t->swizzle[0]) | uint32_t(t->swizzle[1]) << 8 | uint32_t(t->swizzle[2]) << 16 |
                   uint32_t(t->swizzle[3]) << 24;
@@ -112,6 +112,7 @@ GpuImage* image_of(uint64_t guest) {
     img->format = bc_host_decode(t->format) ? bc_decoded_format(t->format) : vk_format(t->format);  // nvn_bc.cpp
     img->nvn_format = t->format;
     img->uw = t->uw;
+    img->res_scale = t->res_scale;
     if (t->format == 0x1 && t->pool_swizzle == 0x02010101u) {
         img->format = VK_FORMAT_R8G8B8A8_UNORM;
         img->alpha_from_r = true;

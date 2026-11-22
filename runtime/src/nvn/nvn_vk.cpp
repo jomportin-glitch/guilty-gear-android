@@ -482,6 +482,13 @@ Upload upload_alloc(uint64_t size, uint64_t align) {
     if (async_gpu()) return frame_upload_alloc(size, align);
     uint64_t at = (g_upload_used + align - 1) & ~(align - 1);
     if (at + size > g_upload_size) {
+        if (Upload u = staging_spill(size); u.buffer) {
+            static int spilled = 0;
+            if (spilled++ < 16)
+                log("nvn/vk: upload buffer full (%llu + %llu bytes): spilled to staging buffer",
+                    (unsigned long long)at, (unsigned long long)size);
+            return u;
+        }
         log("nvn/vk: upload buffer full (%llu + %llu bytes)", (unsigned long long)at, (unsigned long long)size);
         at = 0;  // wraps: this submit's earlier data may be overwritten (grow the buffer when this shows)
         replay::dedup_reset();  // shared copies may be among them
@@ -577,8 +584,8 @@ void end_and_wait(VkSemaphore wait, VkSemaphore signal) {
     uint64_t t1 = plat::monotonic_ns();
     // 2 s at most: a frame's work takes milliseconds; longer is a shader that does not end.
     if (queued) {
-        VkResult w = p_vkWaitForFences(g_device, 1, &g_fence, VK_TRUE, 2'000'000'000ull);
-        if (w == VK_TIMEOUT) gpu_hung("a submit did not finish in 2 s");
+        VkResult w = p_vkWaitForFences(g_device, 1, &g_fence, VK_TRUE, 5'000'000'000ull);
+        if (w == VK_TIMEOUT) gpu_hung("a submit did not finish in 5 s");
         check(w, "vkWaitForFences");
     }
     frame_times().encode_ns += t1 - t0, frame_times().fence_ns += plat::monotonic_ns() - t1;
@@ -658,10 +665,14 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     g_timing.replay_ns += plat::monotonic_ns() - t0 - (f1.encode_ns - f0.encode_ns) - (f1.fence_ns - f0.fence_ns);
     g_timing.upload_bytes += async ? frame_upload_used() : g_upload_used;
     gpu_profile_mark(g_cb, "end");
-    if (async)  // the profile, zero-draw queries and snapshots read this submit's results right below: waited for
-        frame_submit(VK_NULL_HANDLE, VK_NULL_HANDLE, draw_take_write_backs(),
-                     gpu_profile_on() || zero_draws_on() || debug_snapshots_pending());
-    else
+    if (async) {  // the profile, zero-draw queries and snapshots read this submit's results right below: waited for
+        const bool need_wait = gpu_profile_on() || zero_draws_on() || debug_snapshots_pending();
+        std::vector<WriteBack> wbs = draw_take_write_backs();
+        if (!frame_has_gpu_work() && !need_wait && wbs.empty())
+            frame_abort_empty();
+        else
+            frame_submit(VK_NULL_HANDLE, VK_NULL_HANDLE, std::move(wbs), need_wait);
+    } else
         end_and_wait(VK_NULL_HANDLE, VK_NULL_HANDLE);
     draw_end_submit();  // not waited for: snapshots only (the write-backs went with the submit)
     gpu_profile_collect(), zero_draws_collect();

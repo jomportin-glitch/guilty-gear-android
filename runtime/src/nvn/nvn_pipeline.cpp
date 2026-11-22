@@ -86,19 +86,28 @@ VkShaderStageFlags stage_bit(ShaderStage s) {
 
 // `kinds`: per vertex input location, 0 float or the integer kind of its attribute format (vertex_int_kind).
 // `unwritten`: fragment input locations the vertex stage does not write (default_unwritten_inputs).
-VkShaderModule module_of(const ShaderInfo* s, const uint8_t* kinds = nullptr, uint32_t unwritten = 0) {
-    static std::map<std::tuple<const ShaderInfo*, std::string, uint32_t>, VkShaderModule> cache;
+// `base_instance_zero`: replace BuiltIn BaseInstance load with 0 for 3D slice-loop draws (patch_base_instance_zero).
+VkShaderModule module_of(const ShaderInfo* s, const uint8_t* kinds = nullptr, uint32_t unwritten = 0,
+                         bool base_instance_zero = false) {
+    static std::map<std::tuple<const ShaderInfo*, std::string, uint32_t, bool>, VkShaderModule> cache;
     // The integer-vertex-input patch (skinned models' bone indices; without it Metal refuses every character's
     // pipeline, DEBUG.md #25/#26). NX_INT_ATTRIBS=0 turns it off.
     static const char* int_env = std::getenv("NX_INT_ATTRIBS");
     static const bool off = int_env && int_env[0] == '0';
     std::string k = kinds && !off ? std::string(reinterpret_cast<const char*>(kinds), 16) : std::string(16, '\0');
-    auto& m = cache[{s, k, unwritten}];
+    auto& m = cache[{s, k, unwritten, base_instance_zero}];
     if (!m) {
         const uint64_t module_t0 = plat::monotonic_ns();
         bool is_patched = false;
         const uint8_t* int_kinds = k != std::string(16, '\0') ? reinterpret_cast<const uint8_t*>(k.data()) : nullptr;
         std::vector<uint32_t> code = patched_spirv(s, int_kinds, unwritten, &is_patched);
+        if (s->stage == ShaderStage::Vertex && base_instance_zero) {
+            std::vector<uint32_t> sliced;
+            if (patch_base_instance_zero(code, sliced))
+                code.swap(sliced);
+            else
+                log("nvn/vk: shader %s: base_instance_zero not patched", s->hash.c_str());
+        }
         if (s->stage == ShaderStage::Vertex && uw_on()) {  // NX_ULTRAWIDE: gl_Position.x * spec constant 0
             std::vector<uint32_t> scaled;
             if (patch_x_scale(code, scaled)) code.swap(scaled);
@@ -738,6 +747,7 @@ PipelineKey canonical_key(const PipelineKey& in) {
     k.polygon.offset_enables = in.polygon.offset_enables & offset_bit ? 7 : 0;
     k.depth_clamp = in.depth_clamp && vk_features().depthClamp ? 1 : 0;
     k.alpha_to_coverage = in.alpha_to_coverage ? 1 : 0;
+    k.layered_3d = in.layered_3d ? 1 : 0;
     k.uw_x = in.uw_x;
     return k;
 }
@@ -775,7 +785,8 @@ std::unique_ptr<PipeBuild> prepare_graphics_pipeline(const PipelineKey& key, con
         auto& st = stages[nstages++];
         st.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         st.stage = VkShaderStageFlagBits(stage_bit(s->stage));
-        st.module = module_of(s, s == key.vs ? int_kinds : nullptr, s == key.fs ? unwritten : 0);
+        st.module = module_of(s, s == key.vs ? int_kinds : nullptr, s == key.fs ? unwritten : 0,
+                              s == key.vs && key.layered_3d != 0);
         st.pName = "main";
         if (s == key.vs && key.uw_x > 0) {  // NX_ULTRAWIDE: constant 0 of the patched vertex module
             static VkSpecializationMapEntry entry{0, 0, sizeof(float)};
@@ -989,17 +1000,22 @@ void pipeline_begin_submit() {
 
 uint64_t g_not_ready[6];  // why sampled_ready said no: no image, dirty, texel writes, rendered, not uploaded, layout
 
-bool sampled_ready(uint64_t texture) {
-    Texture* t = get<Texture>(texture);
-    if (!t || !t->image) return g_not_ready[0]++, false;  // no image yet (missing textures are the caller's)
-    check_linear_content(*t);
-    if (t->dirty && !t->image->rendered) return g_not_ready[1]++, false;
-    if (t->has_writes.load(std::memory_order_acquire)) return g_not_ready[2]++, false;  // no lock (nvn.h)
-    const GpuImage& img = *t->image;
+bool sampled_ready_tex(Texture& t) {
+    if (!t.image) return g_not_ready[0]++, false;
+    check_linear_content(t);
+    if (t.dirty && !t.image->rendered) return g_not_ready[1]++, false;
+    if (t.has_writes.load(std::memory_order_acquire)) return g_not_ready[2]++, false;  // no lock (nvn.h)
+    const GpuImage& img = *t.image;
     bool ok = img.rendered ? img.layout == VK_IMAGE_LAYOUT_GENERAL
                            : img.uploaded && img.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     if (!ok) g_not_ready[img.rendered ? 3 : !img.uploaded ? 4 : 5]++;
     return ok;
+}
+
+bool sampled_ready(uint64_t texture) {
+    Texture* t = get<Texture>(texture);
+    if (!t) return g_not_ready[0]++, false;
+    return sampled_ready_tex(*t);
 }
 
 void sampled_ready_log() {
@@ -1013,7 +1029,8 @@ VkImageView attachment_view(GpuImage& img, uint32_t level, uint32_t layer, VkFor
     if (format == VK_FORMAT_UNDEFINED) format = img.format;
     level = std::min(level, img.levels - 1);
     // A 3D image's slice is a layer of its 2D-array-compatible views, counted at this level.
-    layer = std::min(layer, img.view_type == VK_IMAGE_VIEW_TYPE_3D ? std::max(1u, img.depth >> level) - 1 : img.layers - 1);
+    uint32_t total_layers = img.view_type == VK_IMAGE_VIEW_TYPE_3D ? std::max(1u, img.depth >> level) : img.layers;
+    layer = std::min(layer, total_layers - 1);
     if (level == 0 && layer == 0 && img.levels == 1 && img.layers == 1 && img.view_type == VK_IMAGE_VIEW_TYPE_2D &&
         format == img.format)
         return img.view;
@@ -1083,9 +1100,36 @@ void preupload_flushed_textures(VkCommandBuffer cb) {
         if (!t || !t->image || t->image->rendered) continue;
         if (t->watched.load(std::memory_order_acquire)) check_linear_content(*t);
         if (!t->dirty.load(std::memory_order_acquire) && !t->has_writes.load(std::memory_order_acquire)) continue;
-        if (GpuImage* img = ensure_contents(cb, guest); img && !img->rendered)
+        if (GpuImage* img = ensure_contents(cb, guest); img && !img->rendered) {
+            frame_mark_gpu_work();
             transition(cb, *img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
     }
+}
+
+VkImageView sampled_view_ready(VkCommandBuffer cb, const Texture& t, GpuImage& img, const ImageShape& shape,
+                               const ViewInfo* view, VkImageLayout* layout) {
+    *layout = img.rendered ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    static const bool pool_any = std::getenv("NX_POOL_SWIZZLE_ANY") != nullptr;
+    ViewInfo vi = view ? *view : ViewInfo{};
+    if (!vi.swizzle && !img.alpha_from_r) {
+        uint32_t s = pool_any || !view ? t.pool_swizzle.load(std::memory_order_relaxed) : 0u;
+        if (!s)
+            for (int k = 0; k < 4; k++) s |= uint32_t(std::min<uint8_t>(t.swizzle[k], 5)) << (8 * k);
+        vi.swizzle = s;
+    }
+    if (!ufloat_raw() && !img.alpha_from_r && (img.nvn_format == 0x3f || vi.format == 0x3f)) {
+        uint32_t s = vi.swizzle ? vi.swizzle : 0x05040302u;
+        for (int k = 0; k < 4; k++)
+            if ((s >> (8 * k) & 0xFF) == 5) s = (s & ~(0xFFu << (8 * k))) | (1u << (8 * k));
+        vi.swizzle = s;
+    }
+    VkImageView v = view_of(img, view_type(shape), vi);
+    if (!v) {
+        *layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        return dummy_view(cb, shape);
+    }
+    return v;
 }
 
 VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape& shape, const ViewInfo* view,

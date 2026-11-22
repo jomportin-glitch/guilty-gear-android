@@ -75,6 +75,7 @@ struct PipelineKey {
     uint32_t depth_clamp = 0;  // SetDepthClamp (applied only where the device has the depthClamp feature)
     uint32_t ufloat_colors = 0;  // bit k: colour target k is R11G11B10F (no alpha: destination alpha reads 1)
     uint32_t alpha_to_coverage = 0;  // BindMultisampleState (G7)
+    uint32_t layered_3d = 0;         // 3D render target slice loop (patch BaseInstance -> 0 so firstInstance = slice)
     float uw_x = 0;  // NX_ULTRAWIDE: gl_Position.x scale of the vertex stage (0: none, the module has no constant)
 };
 VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout);
@@ -93,6 +94,7 @@ bool depth_remap();  // NX_CLIP_Z_PATCH: clip z -w..w mapped in the vertex shade
 // then nothing maps it. The default, NEAR_IS_MINUS_W (0, Wonder), is -w..w.
 bool clip_z_minus_one();
 bool patch_clip_z(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);  // nvn_spirv_clip.cpp
+bool patch_base_instance_zero(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);  // nvn_spirv_clip.cpp
 void clip_z_module(const ShaderInfo* s, std::vector<uint32_t>& code);             // patch_clip_z if depth_remap
 
 // Integer vertex inputs (nvn_spirv_patch.cpp): the kind of an NVN attribute format (0 float, 1 unsigned bits,
@@ -104,6 +106,7 @@ bool patch_int_inputs(const std::vector<uint32_t>& in, const uint8_t kinds[16], 
 bool clamp_uniform_indices(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, uint64_t* bindings);
 // Storage buffer bindings the shader writes (nvn_spirv_patch.cpp).
 uint64_t written_storage_bindings(const ShaderInfo* s);
+uint64_t written_image_bindings(const ShaderInfo* s);
 uint64_t dynamic_uniform_bindings(const ShaderInfo* s);
 // Compute: the shared memory array redeclared with the control section's size (the translator declares 48 KB, past
 // Metal's 32 KB). Fragment: the input locations in `locations` (bit mask) that the vertex stage does not write become
@@ -129,6 +132,9 @@ VkImageView storage_view(VkCommandBuffer cb, uint64_t texture, const ImageShape&
 // images the GPU renders stay GENERAL (a bloom chain samples one level while rendering another).
 VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape& shape, const ViewInfo* view,
                          VkImageLayout* layout);
+// Fast path when gather_textures() already verified sampled_ready_tex(*t) and resolved img.
+VkImageView sampled_view_ready(VkCommandBuffer cb, const Texture& t, GpuImage& img, const ImageShape& shape,
+                               const ViewInfo* view, VkImageLayout* layout);
 // The image behind a texture with its contents in place (uploaded, CPU writes applied, never-written ones cleared);
 // null for an unknown texture. Records transfers: outside render passes.
 GpuImage* ensure_contents(VkCommandBuffer cb, uint64_t texture);
@@ -158,6 +164,7 @@ VkFormat view_format(const GpuImage& img, uint32_t nvn);
 void forget_image_views(const GpuImage& img);
 // True when sampled_view() would need no transfer or layout change (it can then be called inside a render pass).
 bool sampled_ready(uint64_t texture);
+bool sampled_ready_tex(Texture& t);
 void pipeline_begin_submit();  // per-submit state (the content checks of pitch-linear textures)
 VkImageViewType view_type(const ImageShape& shape);  // the view type a shader's image declaration samples
 bool dummy_ready(const ImageShape& shape);

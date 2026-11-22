@@ -204,6 +204,8 @@ void draw_clear(VkCommandBuffer cb, const Targets& t, const Cmd& c) {
     GpuImage* img = guest ? image_of(guest) : nullptr;
     if (!img || color != (img->aspect == VK_IMAGE_ASPECT_COLOR_BIT)) return;
     if (color && !(c.mask & 0xF)) return;  // no channel enabled
+    if (render_skipped() && !replay::target_must_not_skip(img)) return;
+    frame_mark_gpu_work();
     VkClearAttachment a{};
     if (color) {
         a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, a.colorAttachment = c.n;
@@ -235,6 +237,13 @@ void draw_clear(VkCommandBuffer cb, const Targets& t, const Cmd& c) {
             int32_t rx = rect.offset.x, rw = int32_t(rect.extent.width);
             uw_span(rx, rw, full.width);
             rect.offset.x = rx, rect.extent.width = uint32_t(rw);
+        } else if (img->res_scale < 0.999f) {
+            int32_t rx = std::max(0, s[0]), rw = std::max(0, s[2]);
+            int32_t ry = std::max(0, s[1]), rh = std::max(0, s[3]);
+            res_scale_span(rx, rw, img->res_scale, full.width);
+            res_scale_span(ry, rh, img->res_scale, full.height);
+            if (rw <= 0 || rh <= 0) return;
+            rect = {{rx, ry}, {uint32_t(rw), uint32_t(rh)}};
         }
     }
     bool scissored =

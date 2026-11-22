@@ -91,6 +91,7 @@ const Layout kLayouts[] = {
     {"p4au", kP4AU, std::size(kP4AU), false, true, 0, 0.15f, 0.76f},
     {"bbcf", kP4AU, std::size(kP4AU), false, true, 0, 0.15f, 0.76f},
     {"bbtag", kP4AU, std::size(kP4AU), false, true, 0, 0.15f, 0.76f},
+    {"ggst", kP4AU, std::size(kP4AU), false, true, 0, 0.15f, 0.76f},
 };
 
 const Layout* layout() {
@@ -305,7 +306,8 @@ std::shared_ptr<const TouchSnapshot> build_snapshot() {
     const Layout* l = layout();
     const bool fighting = l && l->fighting;
     const bool is_bbtag = std::strcmp(game::kInfo.id, "bbtag") == 0;
-    const bool bbtag_labels = is_bbtag && env_int("NX_TOUCH_LABELS", 0) == 0;
+    const bool is_ggst = std::strcmp(game::kInfo.id, "ggst") == 0;
+    const bool game_labels = (is_bbtag || is_ggst) && env_int("NX_TOUCH_LABELS", 0) == 0;
 
     // Stick defaults and overrides.
     c.stick_x = l ? l->stick_x : 0.15f;
@@ -330,27 +332,40 @@ std::shared_ptr<const TouchSnapshot> build_snapshot() {
     c.frame_step = std::clamp(env_int("NX_FRAME_STEP", 1), 1, 120);
     const char* e_rew = std::getenv("NX_REWIND_BUFFER");
     // Visual frame-history rewind buffer capacity: 0 = off, 1 = default (300f / 5s), or explicit count (e.g. 90/180/300/600).
-    // Enabled by default on BBTAG (300 frames = 5s); other games default to off unless frame controls are enabled.
+    // Enabled by default on BBTAG / GGST (300 frames = 5s); other games default to off unless frame controls are enabled.
     if (e_rew && *e_rew) {
         int v = std::atoi(e_rew);
         c.rewind_frames = (v <= 0) ? 0 : (v == 1 ? 300 : std::clamp(v, 30, 600));
     } else {
-        c.rewind_frames = (c.frame_ctrl || is_bbtag) ? 300 : 0;
+        c.rewind_frames = (c.frame_ctrl || is_bbtag || is_ggst) ? 300 : 0;
     }
 
     const float scale = float(std::clamp(env_int("NX_TOUCH_SIZE", 100), 50, 160)) / 100.0f;
     if (l) {
+        struct LabelOverride {
+            const char* btn;
+            Glyph glyph;
+        };
+        static constexpr LabelOverride kBbtagLabels[] = {
+            {"Y", kGlyphA}, {"X", kGlyphB}, {"A", kGlyphC}, {"B", kGlyphD}, {"R", kGlyphP},
+        };
+        static constexpr LabelOverride kGgstLabels[] = {
+            {"Y", kGlyphP}, {"B", kGlyphK}, {"X", kGlyphS}, {"A", kGlyphH}, {"R", kGlyphD},
+        };
+        const LabelOverride* ov = is_ggst ? kGgstLabels : kBbtagLabels;
+        const size_t ov_n = is_ggst ? std::size(kGgstLabels) : std::size(kBbtagLabels);
         for (size_t k = 0; k < l->count; k++) {
             TouchButton b = l->buttons[k].b;
             bool vis = true;
             layout_entry(l->buttons[k].name, b.x, b.y, b.r, vis);
             if (!vis) continue;
-            if (bbtag_labels) {
-                if (std::strcmp(l->buttons[k].name, "Y") == 0) b.label = touch_label(kGlyphA);
-                else if (std::strcmp(l->buttons[k].name, "X") == 0) b.label = touch_label(kGlyphB);
-                else if (std::strcmp(l->buttons[k].name, "A") == 0) b.label = touch_label(kGlyphC);
-                else if (std::strcmp(l->buttons[k].name, "B") == 0) b.label = touch_label(kGlyphD);
-                else if (std::strcmp(l->buttons[k].name, "R") == 0) b.label = touch_label(kGlyphP);
+            if (game_labels) {
+                for (size_t i = 0; i < ov_n; i++) {
+                    if (std::strcmp(l->buttons[k].name, ov[i].btn) == 0) {
+                        b.label = touch_label(ov[i].glyph);
+                        break;
+                    }
+                }
             }
             b.r *= scale;
             c.buttons.push_back(b);

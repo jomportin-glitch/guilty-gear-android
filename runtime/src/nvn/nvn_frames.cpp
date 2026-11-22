@@ -51,9 +51,9 @@ std::recursive_mutex& gpu_lock();  // nvn_vk.cpp
 
 namespace {
 
-constexpr uint32_t kMaxSlots = 8;
+constexpr uint32_t kMaxSlots = 12;
 constexpr uint32_t kMaxParts = 8;  // command buffers per submit: chunks, the split, the last part
-constexpr uint64_t kFenceTimeout = 2'000'000'000ull;  // a frame's work takes milliseconds; longer is a hung shader
+constexpr uint64_t kFenceTimeout = 5'000'000'000ull;  // heavy scene loads on mobile GPUs can take >2 s
 
 struct Slot {
     VkCommandPool pool = VK_NULL_HANDLE;  // its own (the parts reset together), unless NX_CB_RESET=1
@@ -74,6 +74,7 @@ struct Slot {
     uint64_t ring_end = 0;  // the ring position after this submit's data
     std::vector<WriteBack> write_backs;
     bool replay = false;  // a submit's replay (not a present)
+    bool has_work = false;  // recorded at least one real GPU command (draw/dispatch/clear/copy/upload)
     uint64_t binds_at_split = 0;  // replay::written_bind_count() at the split
     uint64_t begin_ns = 0;
 };
@@ -84,6 +85,7 @@ Slot* g_current = nullptr;               // the slot being recorded
 VkSemaphore g_rendered[kMaxSlots] = {};  // per swapchain image: signaled for its present
 std::atomic<uint64_t> g_submitted{0}, g_completed{0};
 std::atomic<uint64_t> g_barrier{0};  // NX_ASYNC_GPU: the last submit with write-backs, retired before the next replay
+std::atomic<uint64_t> g_deferred_wb{0};  // NX_PIPELINED + frameskip: skipped-frame compute write-backs deferred until next drawn frame
 FrameTimes g_times;
 uint32_t g_max_replays = 2;                       // pipelined: submits in flight
 uint32_t g_plan_dispatches = 0, g_seen_dispatches = 0;  // pipelined: the submit's DispatchCompute commands, replayed
@@ -116,6 +118,7 @@ uint64_t g_spill_size = 0, g_spill_used = 0;
 std::mutex g_grave_lock;
 std::vector<std::pair<uint64_t, std::shared_ptr<GpuImage>>> g_grave;
 std::vector<std::tuple<uint64_t, VkBuffer, VkDeviceMemory>> g_staging;  // staging_alloc's, freed like the grave's
+std::vector<std::pair<uint64_t, VkBufferView>> g_buffer_views;          // per-submit texel buffer views
 
 // GPU-written images of destroyed textures, kept a few submits for a new texture over the same memory with the same
 // shape. Wonder re-creates ~180 NVNtexture objects per frame over the same render-target memory: each got a new
@@ -308,6 +311,7 @@ VkCommandBuffer next_part(Slot& s) {
 // at 58 fps against 40 and had none of the exploded meshes the pipelined one shows in course 1-1 (DEBUG-2 #76).
 // NX_PIPELINED=0: synchronous; 1..4: pipelined, that many submits in flight (2 at least). NX_ASYNC_GPU wins.
 bool pipelined() {
+    if (!vk_device()) return false;  // don't latch before init() sets gpu_is_integrated()
     static const bool on = [] {
         if (env_int("NX_ASYNC_GPU") > 0) return false;
         const char* e = std::getenv("NX_PIPELINED");
@@ -325,6 +329,7 @@ bool pipelined() {
 }
 
 bool async_gpu() {
+    if (!vk_device()) return false;
     static const bool on = pipelined() || env_int("NX_ASYNC_GPU") > 0;
     return on;
 }
@@ -336,7 +341,7 @@ uint64_t frame_recording_serial() { return g_submitted + 1; }  // the serial the
 void frame_init(VkCommandPool pool, uint32_t family, VkBuffer ring, uint8_t* ring_ptr, uint64_t ring_size) {
     // NX_ASYNC_GPU=1 (or 2): two frames in flight; 3 or 4: that many. A frame is a submit and a present, a slot each.
     // NX_PIPELINED likewise (at most that many submits in flight, whatever the slots).
-    uint32_t frames = uint32_t(std::clamp(env_int(pipelined() ? "NX_PIPELINED" : "NX_ASYNC_GPU"), 2, 4));
+    uint32_t frames = uint32_t(std::clamp(env_int(pipelined() ? "NX_PIPELINED" : "NX_ASYNC_GPU"), 2, 6));
     g_max_replays = frames;
     g_slot_count = std::min(kMaxSlots, frames * 2);
     VkDevice d = vk_device();
@@ -380,8 +385,9 @@ void frame_init(VkCommandPool pool, uint32_t family, VkBuffer ring, uint8_t* rin
 
 VkCommandBuffer frame_begin(bool replay) {
     // NX_ASYNC_GPU: this replay may read the results of the last submit that had write-backs. Pipelined: they are
-    // in guest memory since that submit returned.
+    // in guest memory since that submit returned, except skipped-frame compute write-backs deferred to the next drawn frame.
     if (!pipelined() && replay && g_barrier > g_completed) retire_through(g_barrier);
+    if (pipelined() && replay && !render_skipped() && g_deferred_wb > g_completed) retire_through(g_deferred_wb);
     Slot& s = g_slots[g_next];
     if (s.serial) retire_through(s.serial);
     janitor_wait(s.reset_done);
@@ -390,7 +396,7 @@ VkCommandBuffer frame_begin(bool replay) {
     g_next = (g_next + 1) % g_slot_count;
     g_begin = g_head;
     g_spill_buf = VK_NULL_HANDLE, g_spill_ptr = nullptr, g_spill_size = g_spill_used = 0;
-    s.replay = replay, s.part = s.queued = s.waited = 0, s.split_part = -1, s.ok = true;
+    s.replay = replay, s.has_work = false, s.part = s.queued = s.waited = 0, s.split_part = -1, s.ok = true;
     s.begin_ns = plat::monotonic_ns();
     g_plan_dispatches = g_seen_dispatches = 0;
     g_chunking = false;
@@ -410,7 +416,9 @@ size_t frame_plan_split(const std::vector<std::shared_ptr<CmdList>>& lists) {
     g_plan_dispatches = g_seen_dispatches = 0;
     g_chunking = g_chunk_draws && g_current, g_chunk_from = UINT64_MAX;  // not with the profile (not called then)
     // NX_COMPUTE_SEPARATE's write-backs are not counted by written_bind_count(): such a submit is waited for whole.
-    if (!pipelined() || off || !g_current || replay::written_separate()) return SIZE_MAX;
+    // On skipped frames, compute write-backs are deferred until the next drawn frame so splitting adds an extra submit for nothing.
+    if (!pipelined() || off || !g_current || render_skipped() || replay::written_separate() || replay::written_gpu_resident())
+        return SIZE_MAX;
     size_t last = SIZE_MAX;
     for (size_t k = 0; k < lists.size(); k++)
         if (uint32_t n = count_dispatches(*lists[k], 0)) g_plan_dispatches += n, last = k;
@@ -463,6 +471,24 @@ VkSemaphore frame_rendered_semaphore(uint32_t image) {
     return g_rendered[image];
 }
 
+void frame_mark_gpu_work() {
+    if (g_current) g_current->has_work = true;
+}
+
+bool frame_has_gpu_work() {
+    return g_current && (g_current->has_work || g_current->part != 0 || g_current->queued || g_current->descriptors_used || g_spill_buf);
+}
+
+void frame_abort_empty() {
+    if (!g_current) return;
+    Slot& s = *g_current;
+    if (s.has_work || s.part != 0 || s.queued || s.descriptors_used || g_spill_buf) return;
+    if (s.ok) p_vkEndCommandBuffer(s.cbs[0]);
+    s.ok = false;
+    g_head = g_begin;
+    g_current = nullptr;
+}
+
 void frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> write_backs, bool wait_done) {
     if (!g_current) return;
     Slot& s = *g_current;
@@ -499,7 +525,12 @@ void frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> w
         if (wait_done) {
             retire_through(s.serial);
         } else if (!s.write_backs.empty()) {
-            if (has_first && has_last && replay::written_bind_count() == s.binds_at_split) {
+            if (render_skipped()) {
+                // Defer skipped-frame compute write-backs until the next drawn frame starts so the CPU does not
+                // stall behind the previous drawn frame's 3D GPU render.
+                uint64_t cur = g_deferred_wb.load(std::memory_order_relaxed);
+                while (s.serial > cur && !g_deferred_wb.compare_exchange_weak(cur, s.serial, std::memory_order_relaxed)) {}
+            } else if (has_first && has_last && replay::written_bind_count() == s.binds_at_split) {
                 VkFence fences[kMaxParts];
                 wait_fences(fences, queued_fences(s, uint32_t(s.split_part) + 1, fences));
                 apply_write_backs(s);
@@ -673,13 +704,19 @@ void free_retired_images(uint64_t completed) {
         g_grave.erase(done, g_grave.end());
     }
     std::vector<std::pair<VkBuffer, VkDeviceMemory>> staging;
+    std::vector<VkBufferView> views;
     {
         std::lock_guard lk(g_grave_lock);
         auto done = std::stable_partition(g_staging.begin(), g_staging.end(),
                                           [&](const auto& e) { return std::get<0>(e) > completed; });
         for (auto it = done; it != g_staging.end(); ++it) staging.push_back({std::get<1>(*it), std::get<2>(*it)});
         g_staging.erase(done, g_staging.end());
+        auto vdone = std::stable_partition(g_buffer_views.begin(), g_buffer_views.end(),
+                                           [&](const auto& e) { return e.first > completed; });
+        for (auto it = vdone; it != g_buffer_views.end(); ++it) views.push_back(it->second);
+        g_buffer_views.erase(vdone, g_buffer_views.end());
     }
+    for (VkBufferView v : views) p_vkDestroyBufferView(vk_device(), v, nullptr);
     for (auto& [b, m] : staging) p_vkDestroyBuffer(vk_device(), b, nullptr), p_vkFreeMemory(vk_device(), m, nullptr);
     for (auto& img : dead) {
         if (!img || !img->image) continue;
@@ -711,14 +748,14 @@ Texture::~Texture() {
 // A host-visible buffer of its own for one big texture upload: the ring is 256 MB, and a scene load with ASTC decoded
 // to RGBA8 staged 312 MB in one submit, wrapping over its own data before the GPU had copied it (DEBUG-2 #72). Freed
 // once the submit being recorded is retired (as images in the grave). Falls back to the ring if allocation fails.
-Upload staging_alloc(uint64_t size) {
+Upload staging_spill(uint64_t size) {
     g_staging_count++, g_staging_bytes += size;
     VkDevice d = vk_device();
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = size;
-    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bi.usage = kUploadUsage;
     VkBuffer buffer = VK_NULL_HANDLE;
-    if (p_vkCreateBuffer(d, &bi, nullptr, &buffer) != VK_SUCCESS) return upload_alloc(size, 16);
+    if (p_vkCreateBuffer(d, &bi, nullptr, &buffer) != VK_SUCCESS) return {};
     VkMemoryRequirements req{};
     p_vkGetBufferMemoryRequirements(d, buffer, &req);
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -731,11 +768,22 @@ Upload staging_alloc(uint64_t size) {
         p_vkMapMemory(d, memory, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) {
         p_vkDestroyBuffer(d, buffer, nullptr);
         if (memory) p_vkFreeMemory(d, memory, nullptr);
-        return upload_alloc(size, 16);
+        return {};
     }
     std::lock_guard lk(g_grave_lock);
     g_staging.push_back({g_submitted + 1, buffer, memory});
     return {buffer, 0, static_cast<uint8_t*>(p)};
+}
+
+Upload staging_alloc(uint64_t size) {
+    if (Upload u = staging_spill(size); u.buffer) return u;
+    return upload_alloc(size, 16);
+}
+
+void defer_buffer_view(VkBufferView view) {
+    if (!view) return;
+    std::lock_guard lk(g_grave_lock);
+    g_buffer_views.push_back({g_submitted + 1, view});
 }
 
 std::shared_ptr<GpuImage> reuse_image(const Texture& t) {

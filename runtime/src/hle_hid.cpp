@@ -251,6 +251,12 @@ void GetNpadStatesOther(CPU& c) {
 }
 
 // MouseState {s64 sampling; s32 x, y, dx, dy, wheel dx, wheel dy; u32 buttons; u32 attributes}: no mouse.
+void GetMouseState(CPU& c) {
+    if (!c.x[0]) return;
+    std::memset(reinterpret_cast<void*>(c.x[0]), 0, 0x28);
+    st<int64_t>(c.x[0], int64_t(g_sampling));
+}
+
 void GetMouseStates(CPU& c) {
     if (int(c.x[1]) < 1) {
         c.x[0] = 0;
@@ -463,6 +469,7 @@ NX_HLE("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj", GetNpadStatesOt
 NX_HLE("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj", GetNpadStatesOther);
 NX_HLE("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", GetNpadStatesOther);
 NX_HLE("_ZN2nn3hid15InitializeMouseEv", noop);
+NX_HLE("_ZN2nn3hid13GetMouseStateEPNS0_10MouseStateE", GetMouseState);
 NX_HLE("_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEi", GetMouseStates);
 NX_HLE("_ZN2nn3hid18InitializeKeyboardEv", noop);
 NX_HLE("_ZN2nn3hid16GetKeyboardStateEPNS0_13KeyboardStateE", GetKeyboardState);
