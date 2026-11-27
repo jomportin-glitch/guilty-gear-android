@@ -1339,7 +1339,7 @@ void ExtractorSetDataSourceStream(CPU& c) {
     c.x[1] = handle;
     c.x[2] = reinterpret_cast<uint64_t>(&total_size);
     call(c, fn_size);
-    if (total_size <= 0 || total_size > (128ll << 20)) {
+    if (total_size <= 0 || total_size > (512ll << 20)) {
         log("movie: Extractor: ClientStreamReader::GetSize('%s') invalid (%lld)", uri.c_str(), (long long)total_size);
         c.x[0] = reader;
         c.x[1] = handle;

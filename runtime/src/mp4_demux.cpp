@@ -223,7 +223,7 @@ void build_samples(Track& t, const Tables& tb) {
     for (const auto& [n, off] : tb.ctts)
         for (uint32_t k = 0; k < n && i < t.samples.size(); k++, i++) t.samples[i].time_us += int32_t(off);
     const double scale = t.timescale ? 1e6 / double(t.timescale) : 1.0;
-    for (auto& sm : t.samples) sm.time_us = int64_t(double(sm.time_us - tb.edit_media_time) * scale);
+    for (auto& sm : t.samples) sm.time_us = std::max<int64_t>(0, int64_t(double(sm.time_us - tb.edit_media_time) * scale));
     if (tb.stss.empty())
         for (auto& sm : t.samples) sm.sync = true;
     else
