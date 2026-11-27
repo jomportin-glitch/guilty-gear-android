@@ -216,6 +216,8 @@ uint64_t submits_called() {
 
 // MemoryPoolInvalidateMappedRange / Finalize (nvn_objects.cpp): the CPU reads or frees what submits made so far use.
 void wait_submits_so_far(int site) { wait_submits(submits_called(), site); }
+bool pipelined();             // nvn_frames.cpp
+uint64_t drawn_frame_ema_ns();  // nvn_vk.cpp
 
 namespace {
 
@@ -264,6 +266,11 @@ void QueueFinalize(CPU&) {}
 // skips stays in step with one that does not.
 std::atomic<bool> g_skip_next{false};     // the frame being recorded now: its picture is skipped
 std::atomic<bool> g_replay_skips{false};  // the replay running now belongs to such a frame
+std::atomic<uint64_t> g_replay_frame{1};  // monotonic replay-thread frame index (incremented per present/skip)
+std::atomic<int> g_parity_alt_frames{0};  // frames to run period-3 (D,D,S) after detecting odd/even target starvation
+std::atomic<uint64_t> g_last_submit_job{0};  // last gpu_submit worker job (for NX_SYNC_SUBMIT=1)
+std::atomic<uint64_t> g_window_tex[16] = {};
+std::atomic<uint32_t> g_window_tex_n{0};
 uint64_t g_frames_skipped = 0;
 
 int frameskip_mode() { return plat::frameskip_live_mode(); }
@@ -296,7 +303,7 @@ void QueueSubmitCommands(CPU& c) {  // (NVNqueue*, int count, const NVNcommandHa
     }
     tl("submit-call");
     const bool skip = g_skip_next.load(std::memory_order_relaxed);
-    worker_run([lists = std::move(lists), deferred, skip] {
+    uint64_t job = worker_run([lists = std::move(lists), deferred, skip] {
         tl("replay>");
         g_replay_skips.store(skip, std::memory_order_relaxed);
         gpu_submit(lists, deferred);
@@ -304,6 +311,7 @@ void QueueSubmitCommands(CPU& c) {  // (NVNqueue*, int count, const NVNcommandHa
         tl("replay<");
         submit_done();
     });
+    g_last_submit_job.store(job, std::memory_order_relaxed);
 }
 void QueueFlush(CPU&) {}
 void QueueFinish(CPU&) {
@@ -317,9 +325,16 @@ void QueueFenceSync(CPU& c) {
     if (auto* s = get<Sync>(guest)) {
         s->signaled = true;
         s->seq = submits_called();
-        s->job = worker_run([guest] {
-            if (auto* s = get<Sync>(guest)) s->serial = gpu_serial();
-        });
+        if (nx::nvn::pipelined()) {
+            // Under NX_PIPELINED, gpu_serial() is always 0 and all guest RAM reads finish in wait_submits(s->seq);
+            // avoid queuing a no-op lambda behind gpu_present() that would stall the next frame's nvnSyncWait.
+            s->job = 0;
+            s->serial = 0;
+        } else {
+            s->job = worker_run([guest] {
+                if (auto* s = get<Sync>(guest)) s->serial = gpu_serial();
+            });
+        }
     }
 }
 void QueueWaitSync(CPU& c) { c.x[0] = 1; }  // NVNboolean (NVNqueue*, const NVNsync*): one queue, in order
@@ -382,6 +397,9 @@ void WindowInitialize(CPU& c) {  // NVNboolean (NVNwindow*, const NVNwindowBuild
     }
     int n = int(w.textures.size());
     w.active = n > 0 ? n : 1;
+    uint32_t wn = std::min<uint32_t>(uint32_t(w.textures.size()), 16u);
+    for (uint32_t k = 0; k < wn; k++) g_window_tex[k].store(w.textures[k], std::memory_order_relaxed);
+    g_window_tex_n.store(wn, std::memory_order_release);
     w.interval = int(driver(c, "nvnWindowBuilderGetPresentInterval", {builder}));
     if (w.interval <= 0) w.interval = 1;
     log("nvn: window %llx: %d textures (%d active), present interval %d", (unsigned long long)guest,
@@ -709,8 +727,14 @@ void QueuePresentTexture(CPU& c) {
     plat::perf_hint_thread();
     if (work_from) plat::perf_hint_frame(int64_t(t_in - work_from));
     if (auto* w = get<Window>(c.x[1])) {
-        // At most two presents queued: the game runs at most two frames ahead of the replay.
+        // At most `ahead` presents queued (default 2; NX_REPLAY_AHEAD=1 keeps the game at most 1 frame ahead of the
+        // replay so 2-frame guest dynamic bone/uniform rings cannot be overwritten while a prior frame replays).
+        static const int ahead = [] {
+            const char* e = std::getenv("NX_REPLAY_AHEAD");
+            return e && std::atoi(e) == 1 ? 1 : 2;
+        }();
         static uint64_t queued[2] = {};
+        static uint64_t last_present_job = 0;
         static int next_slot = 0;
         const bool skipped = g_skip_next.load(std::memory_order_relaxed);
         worker_wait(queued[next_slot]);
@@ -720,11 +744,24 @@ void QueuePresentTexture(CPU& c) {
             size_t idx = size_t(c.x[2]) < w->textures.size() ? size_t(c.x[2]) : (size_t(c.x[2]) % w->textures.size());
             last_texture = w->textures[idx];
             last_crop = {w->crop[0], w->crop[1], w->crop[2], w->crop[3]};
-            if (skipped)
+            if (skipped) {
                 g_frames_skipped++;
-            else
-                queued[next_slot] = worker_run([last_texture, last_crop] { gpu_present(last_texture, last_crop.data(), false); });
-            next_slot ^= 1;
+                // Keep the replay-ahead cap intact across skipped frames so the game thread cannot lap
+                // the replay worker and overwrite in-flight dynamic bone/vertex buffers.
+                queued[next_slot] = worker_run([] { g_replay_frame.fetch_add(1, std::memory_order_relaxed); });
+            } else {
+                last_present_job = worker_run([last_texture, last_crop] {
+                    gpu_present(last_texture, last_crop.data(), false);
+                    g_replay_frame.fetch_add(1, std::memory_order_relaxed);
+                });
+                queued[next_slot] = last_present_job;
+            }
+            if (ahead > 1) next_slot ^= 1;
+            // NX_SYNC_SUBMIT=1: wait for this frame's gpu_submit replay (guest RAM reads) to finish before returning
+            // to the game thread, while letting gpu_present run asynchronously in parallel with next-frame CPU logic.
+            // Prevents 1-frame guest CPU overwrites (e.g. head/morph vertex/bone buffers racing with earlier compute).
+            static const bool sync_submit = std::getenv("NX_SYNC_SUBMIT") && std::getenv("NX_SYNC_SUBMIT")[0] == '1';
+            if (sync_submit) worker_wait(g_last_submit_job.load(std::memory_order_relaxed));
         } else {
             static int no_tex_log = 0;
             if (no_tex_log++ < 5) log("nvn: QueuePresentTexture: window %llx has 0 textures!", (unsigned long long)c.x[1]);
@@ -739,7 +776,7 @@ void QueuePresentTexture(CPU& c) {
 #endif
             } else {
                 // Ensure the just-submitted present finishes before we enter the pause redraw loop.
-                worker_wait(queued[next_slot ^ 1]);
+                worker_wait(last_present_job);
                 // Redraw once immediately so paused badges show right away.
                 if (last_texture) {
                     plat::consume_paused_redraw();
@@ -749,12 +786,21 @@ void QueuePresentTexture(CPU& c) {
 #if NX_NCE
                     nce::sync_tick_offset();
 #endif
-                    if (plat::poll_frame_hold_resume(plat::monotonic_ns())) break;
-                    if (plat::consume_frame_step() > 0) break;
-                    if (plat::consume_paused_redraw() && last_texture) {
+                    const uint64_t now_p = plat::monotonic_ns();
+                    const bool replay_anim = plat::tick_instant_replay(now_p);
+                    if (!plat::instant_replay_active()) {
+                        if (plat::poll_frame_hold_resume(now_p)) break;
+                        if (plat::consume_frame_step() > 0) break;
+                    }
+                    if ((plat::consume_paused_redraw() || replay_anim) && last_texture) {
                         worker_wait(worker_run([last_texture, last_crop] { gpu_present(last_texture, last_crop.data(), true); }));
                     }
-                    plat::sleep_ns(8'000'000);
+                    if (replay_anim) {
+                        const uint64_t elapsed = plat::monotonic_ns() - now_p;
+                        if (elapsed < 16'000'000ull) plat::sleep_ns(int64_t(16'000'000ull - elapsed));
+                    } else {
+                        plat::sleep_ns(8'000'000);
+                    }
                 }
 #if NX_NCE
                 nce::sync_tick_offset();
@@ -774,20 +820,68 @@ void QueuePresentTexture(CPU& c) {
         }();
         static int64_t debt_ns = 0;
         static int consec_skips = 0;
+        static int consec_drawn = 0;
+        static bool prev_skipped = false;
         if (plat::game_speed_pct() < 100 || was_paused || plat::frame_paused() || mode == 0) {
             debt_ns = 0;
             consec_skips = 0;
+            consec_drawn = 0;
+            prev_skipped = false;
             g_skip_next = false;
         } else if (mode == 2) {
             debt_ns = 0;
             bool skip_next = !skipped;
             consec_skips = skip_next ? 1 : 0;
+            consec_drawn = skipped ? 0 : (consec_drawn + 1);
+            prev_skipped = skipped;
             g_skip_next = skip_next;
         } else {
             const int64_t period_ns = int64_t(effective_display_period_ns());
-            debt_ns = std::clamp<int64_t>(debt_ns + delta, 0, period_ns * 3);
-            bool skip_next = (debt_ns > skip_threshold) && (consec_skips < max_skips);
+            if (skipped) {
+                consec_drawn = 0;
+                // Under NX_REPLAY_AHEAD=1, a skipped frame waits on the previous drawn frame's replay: if that wait
+                // made this skipped frame late (delta > 0), add the lateness instead of crediting debt so we keep a
+                // clean D,S,D,S 60 Hz cadence instead of falling into D,D,S (47 Hz).
+                if (delta > 0) {
+                    debt_ns = std::clamp<int64_t>(debt_ns + delta, 0, period_ns * 2);
+                } else {
+                    int64_t credit = std::max<int64_t>(-delta, period_ns / 2);
+                    debt_ns = std::max<int64_t>(0, debt_ns - credit);
+                }
+            } else {
+                consec_drawn++;
+                if (delta <= 1'000'000) {
+                    // Only decay debt on an on-time drawn frame if the previous frame wasn't skipped (after a skipped
+                    // frame under NX_REPLAY_AHEAD=1, delta <= 0 only reflects the skipped frame's fast replay).
+                    if (!prev_skipped || ahead > 1) {
+                        int64_t credit = std::max<int64_t>(-delta, period_ns / 2);
+                        debt_ns = std::max<int64_t>(0, debt_ns - credit);
+                    }
+                } else {
+                    debt_ns = std::clamp<int64_t>(debt_ns + delta, 0, period_ns * 2);
+                }
+            }
+            int alt = g_parity_alt_frames.load(std::memory_order_relaxed);
+            if (alt > 0) g_parity_alt_frames.fetch_sub(1, std::memory_order_relaxed);
+            // If a single drawn frame averages > 23.5 ms, drawing 2 consecutive frames in period-3/5 exceeds the 30 fps
+            // VSync ceiling and drops logic speed into slow motion (~50-53 Hz). Hold steady D,S,D,S normally (60.0 Hz),
+            // or period-4 D,D,S,S (exact 50% drawn: 1 even + 1 odd every 4 frames -> 60.0 logic Hz & steady 30 fps
+            // presents with symmetric P1/P2 updates) while Character Select alternating portrait capture is active.
+            const bool heavy_frame = nx::nvn::drawn_frame_ema_ns() > 23'500'000ull;
+            const bool want_skip = heavy_frame || debt_ns > skip_threshold;
+            bool skip_next = false;
+            if (alt > 0) {
+                if (want_skip) {
+                    if (skipped)
+                        skip_next = consec_skips < 2;
+                    else
+                        skip_next = consec_drawn >= 2;
+                }
+            } else {
+                skip_next = want_skip && (consec_skips < max_skips) && (consec_drawn >= 1);
+            }
             consec_skips = skip_next ? (consec_skips + 1) : 0;
+            prev_skipped = skipped;
             g_skip_next = skip_next;
         }
     }
@@ -840,6 +934,26 @@ void WindowSetCrop(CPU& c) {
 }  // namespace
 
 bool render_skipped() { return g_replay_skips.load(std::memory_order_relaxed); }
+bool is_window_texture(uint64_t texture) {
+    uint32_t n = g_window_tex_n.load(std::memory_order_acquire);
+    for (uint32_t k = 0; k < n; k++)
+        if (g_window_tex[k].load(std::memory_order_relaxed) == texture) return true;
+    return false;
+}
+uint64_t replay_frame_index() { return g_replay_frame.load(std::memory_order_relaxed); }
+void notify_frameskip_parity_starved(uint32_t w, uint32_t h, uint32_t fmt, uint64_t rf) {
+    g_parity_alt_frames.store(60, std::memory_order_relaxed);
+    static int logged = 0;
+    if (logged < 12) {
+        logged++;
+        log("nvn: frameskip parity-break #%d: target %ux%u f%#x starved on replay frame %llu (switching to D,D,S,S)",
+            logged, w, h, fmt, (unsigned long long)rf);
+    }
+}
+void refresh_frameskip_parity_alt() {
+    if (g_parity_alt_frames.load(std::memory_order_relaxed) > 0)
+        g_parity_alt_frames.store(30, std::memory_order_relaxed);
+}
 
 NX_HLE("nvnWindowSetCrop", WindowSetCrop);
 NX_HLE("nvnSyncInitialize", SyncInitialize);

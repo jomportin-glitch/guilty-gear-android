@@ -239,6 +239,11 @@ File::~File() {
 }
 
 bool File::read_at(uint64_t offset, void* dst, size_t size) {
+    if (!mem.empty()) {
+        if (offset > mem.size() || size > mem.size() - offset) return false;
+        if (size) std::memcpy(dst, mem.data() + offset, size);
+        return true;
+    }
     if (f) return seek(f, offset) && std::fread(dst, 1, size, f) == size;
     if (img && entry) {
         return (aoc_index >= 0 ? img->aoc_read(aoc_index, *entry, offset, dst, size)
@@ -258,6 +263,19 @@ bool File::open(const nxi::GameImage* image, const nxi::GameImage::Entry* e, std
     img = image;
     entry = e;
     aoc_index = aoc;
+    return parse_moov(error);
+}
+
+bool File::open(const void* data, size_t size, std::string& error) {
+    if (!data || !size) return error = "empty memory buffer", false;
+    const auto* p = static_cast<const uint8_t*>(data);
+    mem.assign(p, p + size);
+    return parse_moov(error);
+}
+
+bool File::open(std::vector<uint8_t>&& data, std::string& error) {
+    if (data.empty()) return error = "empty memory buffer", false;
+    mem = std::move(data);
     return parse_moov(error);
 }
 

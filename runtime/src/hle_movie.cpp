@@ -208,7 +208,17 @@ constexpr uint32_t kTryAgain = 0x1001;  // any non-zero status: CriVpdSwitch wai
 
 struct Decoder {
     uint32_t type = 0, format = 0, mode = 0;
+    uint64_t events_ptr = 0;
     uint64_t events[4] = {};
+    bool initial_input_signaled = false;
+    static bool valid_event(uint64_t e) {
+        return e >= 0x100000ull && e < 0x0000800000000000ull && (e & 7ull) == 0;
+    }
+    uint64_t event(int k) {
+        if (!valid_event(events[k]) && valid_event(events_ptr))
+            events[k] = ld<uint64_t>(events_ptr + 8ull * k);
+        return valid_event(events[k]) ? events[k] : 0;
+    }
     int32_t width = 0, height = 0, max_input = 0;
     // From Configure's MediaData (P4AU: the Extractor's track configuration). Empty mime: VP9 video (P5R's CRI).
     std::string mime, csd0, csd1;
@@ -264,8 +274,9 @@ struct Decoder {
     // The output's MediaImage2 ("image-data"), when the codec gives one: offset, column and row step of Y, U, V.
     bool has_planes = false;
     uint32_t plane_off[3] = {}, plane_col[3] = {}, plane_row[3] = {};
-    bool eos_sent = false;   // the game's end of stream went to the codec
-    bool codec_eos = false;  // the end-of-stream picture came out
+    bool eos_sent = false;      // the game's end of stream went to the codec
+    bool codec_eos = false;     // the end-of-stream picture came out
+    bool codec_started = false; // AMediaCodec is in Running state (use flush on Stop/Start instead of recreating)
     bool sw_fallback = false;
 #endif
 
@@ -312,7 +323,17 @@ constexpr int32_t kColorI420 = 19, kColorQcom32m = 0x7FA30C04;
 void to_nv12(const Decoder& d, const uint8_t* src, size_t size, std::vector<uint8_t>& out) {
     const int32_t w = d.width, h = d.height;
     if (d.has_planes) {  // the layout the codec described: any planar or semi-planar YUV 4:2:0, U/V in either order
-        out.resize(size_t(w) * h * 3 / 2);
+        const size_t y_bytes = size_t(w) * h;
+        const size_t nv12_bytes = y_bytes * 3 / 2;
+        out.resize(nv12_bytes);
+        // Fast path: Qualcomm/Android MediaCodec already outputs tight NV12 (contiguous Y followed by interleaved UV).
+        if (d.crop_left == 0 && d.crop_top == 0 && d.plane_off[0] == 0 && d.plane_col[0] == 1 &&
+            d.plane_row[0] == uint32_t(w) && d.plane_off[1] == y_bytes && d.plane_off[2] == y_bytes + 1 &&
+            d.plane_col[1] == 2 && d.plane_col[2] == 2 && d.plane_row[1] == uint32_t(w) &&
+            d.plane_row[2] == uint32_t(w) && nv12_bytes <= size) {
+            std::memcpy(out.data(), src, nv12_bytes);
+            return;
+        }
         const uint64_t yo = d.plane_off[0] + uint64_t(d.crop_top) * d.plane_row[0] + uint64_t(d.crop_left) * d.plane_col[0];
         for (int32_t r = 0; r < h; r++) {
             const uint64_t at = yo + uint64_t(r) * d.plane_row[0];
@@ -320,15 +341,18 @@ void to_nv12(const Decoder& d, const uint8_t* src, size_t size, std::vector<uint
             if (d.plane_col[0] == 1) std::memcpy(out.data() + size_t(r) * w, src + at, size_t(w));
             else for (int32_t x = 0; x < w; x++) out[size_t(r) * w + x] = src[at + uint64_t(x) * d.plane_col[0]];
         }
-        uint8_t* uv = out.data() + size_t(w) * h;
+        uint8_t* uv = out.data() + y_bytes;
         const uint64_t uo = d.plane_off[1] + uint64_t(d.crop_top / 2) * d.plane_row[1] + uint64_t(d.crop_left / 2) * d.plane_col[1];
         const uint64_t vo = d.plane_off[2] + uint64_t(d.crop_top / 2) * d.plane_row[2] + uint64_t(d.crop_left / 2) * d.plane_col[2];
+        const bool interleaved_uv = d.plane_col[1] == 2 && d.plane_col[2] == 2 && d.plane_row[1] == d.plane_row[2] && vo == uo + 1;
         for (int32_t r = 0; r < h / 2; r++) {
             const uint64_t ua = uo + uint64_t(r) * d.plane_row[1], va = vo + uint64_t(r) * d.plane_row[2];
             if (ua + uint64_t(w / 2 - 1) * d.plane_col[1] >= size || va + uint64_t(w / 2 - 1) * d.plane_col[2] >= size) return;
             uint8_t* row = uv + size_t(r) * w;
-            for (int32_t x = 0; x < w / 2; x++)
-                row[2 * x] = src[ua + uint64_t(x) * d.plane_col[1]], row[2 * x + 1] = src[va + uint64_t(x) * d.plane_col[2]];
+            if (interleaved_uv) std::memcpy(row, src + ua, size_t(w));
+            else
+                for (int32_t x = 0; x < w / 2; x++)
+                    row[2 * x] = src[ua + uint64_t(x) * d.plane_col[1]], row[2 * x + 1] = src[va + uint64_t(x) * d.plane_col[2]];
         }
         return;
     }
@@ -428,7 +452,10 @@ bool pump(Decoder& d, int64_t wait_us) {
             AMediaCodec_stop(d.codec);
             AMediaCodec_delete(d.codec);
             d.codec = make_codec(d, true);
-            if (d.codec && AMediaCodec_start(d.codec) != AMEDIA_OK) {
+            d.codec_started = false;
+            if (d.codec && AMediaCodec_start(d.codec) == AMEDIA_OK) {
+                d.codec_started = true;
+            } else if (d.codec) {
                 AMediaCodec_delete(d.codec);
                 d.codec = nullptr;
             }
@@ -509,6 +536,9 @@ AMediaCodec* make_codec(const Decoder& d, bool force_sw) {
 // For the per-present film trace (NX_TRACE_VIDEO, nvn_queue.cpp): pictures the game took, and the last one's pts.
 std::atomic<uint64_t> g_movie_gots{0};
 std::atomic<int64_t> g_movie_last_pts{0};
+// Active video decoder dimensions (used by NVN frameskip so video conversion passes are never skipped).
+std::atomic<uint32_t> g_movie_video_width{0};
+std::atomic<uint32_t> g_movie_video_height{0};
 
 namespace {
 
@@ -522,6 +552,7 @@ void ev_trace(const char* what, int index, int extra = -1) {
 }
 
 std::mutex g_lock;
+std::mutex g_pump_signal_lock;  // ordered BEFORE g_lock: prevents pump signaling after DecoderStop/DecoderDtor
 std::unordered_map<uint64_t, std::unique_ptr<Decoder>> g_decoders;
 uint64_t g_next_id = 1;
 
@@ -530,27 +561,73 @@ Decoder* decoder(uint64_t self) {
     return it == g_decoders.end() ? nullptr : it->second.get();
 }
 
-// The SDK's own nn::os::SignalEvent, outside our lock (the woken threads call back in).
+// The SDK's own nn::os::SignalEvent / ClearEvent, outside g_lock (the woken threads call back in).
 void signal(CPU& c, uint64_t event) {
     static const uint64_t fn = find_symbol("_ZN2nn2os11SignalEventEPNS0_9EventTypeE");
-    if (!event || !fn) return;
+    if (!fn || !event || event < 0x100000ull || event >= 0x0000800000000000ull || (event & 7ull)) return;
+    uint64_t saved[31];
+    std::memcpy(saved, c.x, sizeof saved);
     c.x[0] = event;
     call(c, fn);
+    std::memcpy(c.x, saved, sizeof saved);
+}
+
+void clear_event(CPU& c, uint64_t event) {
+    static const uint64_t fn = find_symbol("_ZN2nn2os10ClearEventEPNS0_9EventTypeE");
+    if (!fn || !event || event < 0x100000ull || event >= 0x0000800000000000ull || (event & 7ull)) return;
+    uint64_t saved[31];
+    std::memcpy(saved, c.x, sizeof saved);
+    c.x[0] = event;
+    call(c, fn);
+    std::memcpy(c.x, saved, sizeof saved);
 }
 
 void signal_all(CPU& c, const std::vector<uint64_t>& events) {
     for (uint64_t e : events) signal(c, e);
 }
 
+void update_active_video_size_locked() {
+    uint32_t w = 0, h = 0;
+    for (const auto& [id, d] : g_decoders) {
+        if (d->started && !d->audio && d->width > 0 && d->height > 0) {
+            w = uint32_t(d->width), h = uint32_t(d->height);
+            break;
+        }
+    }
+    g_movie_video_width.store(w, std::memory_order_relaxed);
+    g_movie_video_height.store(h, std::memory_order_relaxed);
+}
+
 // D2 (+0x00) and D0 (+0x08): the deleting one frees the object with the game's operator delete.
 void DecoderDtor(CPU& c) {
-    std::lock_guard lk(g_lock);
-    auto it = g_decoders.find(ld<uint64_t>(c.x[0] + 8));
-    if (it == g_decoders.end()) return;
 #if defined(__ANDROID__)
-    if (it->second->codec) AMediaCodec_delete(it->second->codec);
+    AMediaCodec* dead_codec = nullptr;
+    bool was_started = false;
 #endif
-    g_decoders.erase(it);
+    uint64_t evs[4] = {};
+    {
+        std::lock_guard plk(g_pump_signal_lock);
+        {
+            std::lock_guard lk(g_lock);
+            auto it = g_decoders.find(ld<uint64_t>(c.x[0] + 8));
+            if (it == g_decoders.end()) return;
+            for (int k = 0; k < 4; k++) evs[k] = Decoder::valid_event(it->second->events[k]) ? it->second->events[k] : 0;
+#if defined(__ANDROID__)
+            dead_codec = it->second->codec;
+            was_started = it->second->codec_started;
+            it->second->codec = nullptr;
+#endif
+            g_decoders.erase(it);
+            update_active_video_size_locked();
+        }
+        for (uint64_t e : evs) clear_event(c, e);
+    }
+#if defined(__ANDROID__)
+    if (dead_codec) {
+        if (was_started) AMediaCodec_stop(dead_codec);
+        AMediaCodec_delete(dead_codec);
+    }
+#endif
 }
 void DecoderDeletingDtor(CPU& c) {
     const uint64_t self = c.x[0];
@@ -594,8 +671,10 @@ void DecoderConfigure(CPU& c) {
 // Status RegisterClientEvents(DecoderEvents*)
 void DecoderRegisterClientEvents(CPU& c) {
     std::lock_guard lk(g_lock);
-    if (Decoder* d = decoder(c.x[0]))
+    if (Decoder* d = decoder(c.x[0])) {
+        d->events_ptr = c.x[1];
         for (int k = 0; k < 4; k++) d->events[k] = c.x[1] ? ld<uint64_t>(c.x[1] + 8ull * k) : 0;
+    }
     c.x[0] = 0;
 }
 
@@ -637,49 +716,58 @@ void movie_pump_thread(CPU& c) {
         std::vector<uint64_t> events;
         bool dump = false;
         {
-            std::lock_guard lk(g_lock);
-            const uint64_t now = plat::monotonic_ns();
-            for (auto& [id, d] : g_decoders) {
-                if (d->started && d->codec && pump(*d, 0)) events.push_back(d->events[kOutputAvailable]);
-                if (d->started && d->input_wanted && d->backlog() < d->max_backlog())
-                    d->input_wanted = false, events.push_back(d->events[kInputAvailable]);
-                if (!d->started) continue;
-                // NX_MOVIE_DUMP=<n>: the first n times a playing film gets no input for a second, where every guest
-                // thread is (what the game's reader waits for).
-                static int dumps_left = std::getenv("NX_MOVIE_DUMP") ? std::atoi(std::getenv("NX_MOVIE_DUMP")) : 0;
-                if (dumps_left > 0 && d->last_sent_ns && !d->eos_sent && !d->starve_logged &&
-                    now - d->last_sent_ns > 1'000'000'000ull) {
+            std::lock_guard plk(g_pump_signal_lock);
+            {
+                std::lock_guard lk(g_lock);
+                const uint64_t now = plat::monotonic_ns();
+                for (auto& [id, d] : g_decoders) {
+                    if (d->started && !d->initial_input_signaled) {
+                        if (uint64_t ev = d->event(kInputAvailable)) {
+                            d->initial_input_signaled = true;
+                            events.push_back(ev);
+                        }
+                    }
+                    if (d->started && d->codec && pump(*d, 0)) events.push_back(d->event(kOutputAvailable));
+                    if (d->started && d->input_wanted && d->backlog() < d->max_backlog())
+                        d->input_wanted = false, events.push_back(d->event(kInputAvailable));
+                    if (!d->started) continue;
+                    // NX_MOVIE_DUMP=<n>: the first n times a playing film gets no input for a second, where every guest
+                    // thread is (what the game's reader waits for).
+                    static int dumps_left = std::getenv("NX_MOVIE_DUMP") ? std::atoi(std::getenv("NX_MOVIE_DUMP")) : 0;
+                    if (dumps_left > 0 && d->last_sent_ns && !d->eos_sent && !d->starve_logged &&
+                        now - d->last_sent_ns > 1'000'000'000ull) {
+                        int busy = 0;
+                        std::string held;
+                        for (const auto& o : d->outputs)
+                            if (o.busy) busy++, held += " " + std::to_string(o.pts / 1000);
+                        log("movie: no input for %.0f ms (%llu frames in, last pts %lld ms, last taken %lld ms; ready %zu, "
+                            "slots busy %d, their pts in ms:%s): threads follow", double(now - d->last_sent_ns) / 1e6,
+                            (unsigned long long)d->frames_in, (long long)(d->last_sent_pts / 1000),
+                            (long long)(d->last_got_pts / 1000), d->ready.size(), busy, held.c_str());
+                        d->starve_logged = true, dumps_left--, dump = true;
+                    }
+                    if (!d->win_from_ns) d->win_from_ns = now;
+                    if (now - d->win_from_ns < 2'000'000'000ull) continue;
+                    // What the video did over the window: pictures the game sent, the codec decoded, the game took
+                    // (got = copied into its memory, about one per shown frame) and the longest wait between two.
+                    const auto& w = d->win;
+                    const double s = double(now - d->win_from_ns) / 1e9;
                     int busy = 0;
-                    std::string held;
-                    for (const auto& o : d->outputs)
-                        if (o.busy) busy++, held += " " + std::to_string(o.pts / 1000);
-                    log("movie: no input for %.0f ms (%llu frames in, last pts %lld ms, last taken %lld ms; ready %zu, "
-                        "slots busy %d, their pts in ms:%s): threads follow", double(now - d->last_sent_ns) / 1e6,
-                        (unsigned long long)d->frames_in, (long long)(d->last_sent_pts / 1000),
-                        (long long)(d->last_got_pts / 1000), d->ready.size(), busy, held.c_str());
-                    d->starve_logged = true, dumps_left--, dump = true;
+                    for (const auto& o : d->outputs) busy += o.busy;
+                    log("movie: per s: sent %.1f, decoded %.1f, acquired %.1f (+%.1f empty), got %.1f, released %.1f; "
+                        "longest gap between gots %.0f ms; convert %.2f ms, copy %.2f ms, send wait %.2f ms per picture; "
+                        "queued for the codec %zu, ready %zu, slots busy %d",
+                        w.sent / s, w.decoded / s, w.acquired / s, w.empty_acquires / s, w.got / s, w.released / s,
+                        double(w.max_got_gap_ns) / 1e6, w.decoded ? double(w.convert_ns) / 1e6 / double(w.decoded) : 0.0,
+                        w.got ? double(w.copy_ns) / 1e6 / double(w.got) : 0.0,
+                        w.sent ? double(w.send_wait_ns) / 1e6 / double(w.sent) : 0.0, d->to_codec.size(), d->ready.size(), busy);
+                    d->win = {};
+                    d->win_from_ns = now;
                 }
-                if (!d->win_from_ns) d->win_from_ns = now;
-                if (now - d->win_from_ns < 2'000'000'000ull) continue;
-                // What the video did over the window: pictures the game sent, the codec decoded, the game took
-                // (got = copied into its memory, about one per shown frame) and the longest wait between two.
-                const auto& w = d->win;
-                const double s = double(now - d->win_from_ns) / 1e9;
-                int busy = 0;
-                for (const auto& o : d->outputs) busy += o.busy;
-                log("movie: per s: sent %.1f, decoded %.1f, acquired %.1f (+%.1f empty), got %.1f, released %.1f; "
-                    "longest gap between gots %.0f ms; convert %.2f ms, copy %.2f ms, send wait %.2f ms per picture; "
-                    "queued for the codec %zu, ready %zu, slots busy %d",
-                    w.sent / s, w.decoded / s, w.acquired / s, w.empty_acquires / s, w.got / s, w.released / s,
-                    double(w.max_got_gap_ns) / 1e6, w.decoded ? double(w.convert_ns) / 1e6 / double(w.decoded) : 0.0,
-                    w.got ? double(w.copy_ns) / 1e6 / double(w.got) : 0.0,
-                    w.sent ? double(w.send_wait_ns) / 1e6 / double(w.sent) : 0.0, d->to_codec.size(), d->ready.size(), busy);
-                d->win = {};
-                d->win_from_ns = now;
             }
+            signal_all(c, events);
         }
         if (dump) log_guest_threads();
-        signal_all(c, events);
     }
 }
 
@@ -712,16 +800,39 @@ void DecoderStart(CPU& c) {
         if (Decoder* d = decoder(c.x[0])) {
             d->reset_queues();
             d->started = true;
-            input_event = d->events[kInputAvailable];
+            update_active_video_size_locked();
+            input_event = d->event(kInputAvailable);
+            d->initial_input_signaled = input_event != 0;
 #if defined(__ANDROID__)
-            if (d->codec && AMediaCodec_start(d->codec) != AMEDIA_OK) {
-                AMediaCodec_delete(d->codec);
-                d->sw_fallback = true;
-                d->codec = make_codec(*d, true);
-                if (d->codec && AMediaCodec_start(d->codec) != AMEDIA_OK) {
-                    log("movie: the decoder did not start: black frames");
+            if (!d->codec && (d->audio || (d->width > 0 && d->height > 0))) {
+                d->codec = make_codec(*d, d->sw_fallback);
+                d->codec_started = false;
+            }
+            if (d->codec && d->codec_started) {
+                // Already configured & running (DecoderStop flushed it): flush again in <0.1 ms instead of
+                // tearing down and recreating the hardware codec (~140 ms stall on every seek/cursor move).
+                if (AMediaCodec_flush(d->codec) != AMEDIA_OK) d->codec_started = false;
+            }
+            if (d->codec && !d->codec_started) {
+                if (AMediaCodec_start(d->codec) == AMEDIA_OK) {
+                    d->codec_started = true;
+                } else {
                     AMediaCodec_delete(d->codec);
-                    d->codec = nullptr;
+                    d->codec = make_codec(*d, false);
+                    if (d->codec && AMediaCodec_start(d->codec) == AMEDIA_OK) {
+                        d->codec_started = true;
+                    } else {
+                        if (d->codec) AMediaCodec_delete(d->codec);
+                        d->sw_fallback = true;
+                        d->codec = make_codec(*d, true);
+                        if (d->codec && AMediaCodec_start(d->codec) == AMEDIA_OK) {
+                            d->codec_started = true;
+                        } else {
+                            log("movie: the decoder did not start: black frames");
+                            if (d->codec) AMediaCodec_delete(d->codec);
+                            d->codec = nullptr;
+                        }
+                    }
                 }
             }
 #endif
@@ -734,16 +845,26 @@ void DecoderStart(CPU& c) {
     c.x[0] = 0;
 }
 void DecoderStop(CPU& c) {
-    std::lock_guard lk(g_lock);
-    if (Decoder* d = decoder(c.x[0])) {
-        log("movie: decoder stopped at present %llu, %.1f s, after %llu frames in, %llu out (%llu decoded)",
-            (unsigned long long)g_frame.load(), double(plat::monotonic_ns()) / 1e9, (unsigned long long)d->frames_in,
-            (unsigned long long)d->frames_out, (unsigned long long)d->decoded);
+    uint64_t evs[4] = {};
+    {
+        std::lock_guard plk(g_pump_signal_lock);
+        {
+            std::lock_guard lk(g_lock);
+            if (Decoder* d = decoder(c.x[0])) {
+                log("movie: decoder stopped at present %llu, %.1f s, after %llu frames in, %llu out (%llu decoded)",
+                    (unsigned long long)g_frame.load(), double(plat::monotonic_ns()) / 1e9, (unsigned long long)d->frames_in,
+                    (unsigned long long)d->frames_out, (unsigned long long)d->decoded);
+                for (int k = 0; k < 4; k++) evs[k] = Decoder::valid_event(d->events[k]) ? d->events[k] : 0;
 #if defined(__ANDROID__)
-        if (d->codec && d->started) AMediaCodec_stop(d->codec);
+                // Flush instead of AMediaCodec_stop so a subsequent Start (on seek/loop) is instantaneous.
+                if (d->codec && d->codec_started) AMediaCodec_flush(d->codec);
 #endif
-        d->started = false;
-        d->reset_queues();
+                d->started = false;
+                d->reset_queues();
+                update_active_video_size_locked();
+            }
+        }
+        for (uint64_t e : evs) clear_event(c, e);
     }
     c.x[0] = 0;
 }
@@ -757,7 +878,8 @@ void DecoderFlush(CPU& c) {
 #endif
             d->reset_queues();
             d->format_sent = false;
-            input_event = d->started ? d->events[kInputAvailable] : 0;
+            input_event = d->started ? d->event(kInputAvailable) : 0;
+            if (input_event) d->initial_input_signaled = true;
         }
     }
     signal(c, input_event);
@@ -769,7 +891,8 @@ void DecoderAcquireInputBufferIndex(CPU& c) {
     std::lock_guard lk(g_lock);
     Decoder* d = decoder(c.x[0]);
     if (!d || !d->started || d->free_inputs.empty()) return void(c.x[0] = kTryAgain);
-    if (d->mime.size() && d->backlog() >= d->max_backlog()) {  // P4AU's MP4 streams (P5R's CRI: as before)
+    // Don't let an unconsumed/muted audio track block a shared Extractor feeder thread from feeding video.
+    if (!d->audio && d->mime.size() && d->backlog() >= d->max_backlog()) {  // P4AU's MP4 streams (P5R's CRI: as before)
         d->input_wanted = true;
         return void(c.x[0] = kTryAgain);
     }
@@ -815,6 +938,7 @@ void DecoderSendInputBufferForDecode(CPU& c) {
             const uint8_t* src = d->inputs[index].data() + std::max<int64_t>(0, int64_t(c.x[2]));
             size_t n = std::min<size_t>(size_t(std::max<int64_t>(0, int64_t(c.x[3]))),
                                         d->inputs[index].size() - std::min<size_t>(d->inputs[index].size(), size_t(c.x[2])));
+            if (d->audio && d->to_codec.size() >= d->max_backlog()) d->to_codec.pop_front();
             d->to_codec.push_back({std::vector<uint8_t>(src, src + n), pts, flags & kEndOfStream});
             d->eos_sent |= (flags & kEndOfStream) != 0;
             const uint64_t t0 = plat::monotonic_ns();
@@ -828,9 +952,9 @@ void DecoderSendInputBufferForDecode(CPU& c) {
 #endif
             d->emit(pts, flags & kEndOfStream);
         d->free_inputs.push_back(index);
-        if (!d->format_sent) d->format_sent = true, events.push_back(d->events[kFormatChanged]);
-        if (output) events.push_back(d->events[kOutputAvailable]);
-        events.push_back(d->events[kInputAvailable]);
+        if (!d->format_sent) d->format_sent = true, events.push_back(d->event(kFormatChanged));
+        if (output) events.push_back(d->event(kOutputAvailable));
+        events.push_back(d->event(kInputAvailable));
     }
     signal_all(c, events);
     c.x[0] = 0;
@@ -895,9 +1019,10 @@ void DecoderGetOutputBuffer(CPU& c) {
     // The game's textures over this memory are write-watched (a fault per 4 KB page otherwise: 760 per 1080p frame).
     if (base && cap) plat::write_watch_will_write(reinterpret_cast<uint64_t>(base), std::min<uint64_t>(cap, d->nv12_size()));
     if (!frame.empty() && base && cap) {  // a decoded picture
-        std::memcpy(base, frame.data(), std::min<uint64_t>(cap, frame.size()));
+        const size_t ncopy = std::min<size_t>(cap, frame.size());
+        std::memcpy(base, frame.data(), ncopy);
         st<int32_t>(c.x[2] + kBufOffset, 0);
-        st<int32_t>(c.x[2] + kBufSize, int32_t(std::min<uint64_t>(cap, frame.size())));
+        st<int32_t>(c.x[2] + kBufSize, int32_t(ncopy));
     } else {
         fill_black(*d, c.x[2]);
     }
@@ -944,17 +1069,17 @@ void DecoderReleaseOutputBufferIndex(CPU& c) {
                 auto [pts, flags] = d->pending.front();
                 d->pending.pop_front();
                 d->emit(pts, flags);
-                output_event = d->events[kOutputAvailable];
+                output_event = d->event(kOutputAvailable);
             }
             if (d->input_wanted && d->backlog() < d->max_backlog()) {
                 d->input_wanted = false;
-                input_event = d->events[kInputAvailable];
+                input_event = d->event(kInputAvailable);
             }
 #if defined(__ANDROID__)
             // A picture the codec held for want of a slot; after the end of stream, the last ones are waited for.
             for (int k = 0; k < (d->eos_sent && !d->codec_eos ? 50 : 1) && d->codec; k++)
                 if (pump(*d, d->eos_sent && !d->codec_eos ? 20000 : 0)) {
-                    output_event = d->events[kOutputAvailable];
+                    output_event = d->event(kOutputAvailable);
                     break;
                 }
 #endif
@@ -1123,9 +1248,148 @@ void ExtractorSetDataSource(CPU& c) {
     e->file = std::move(f);
     c.x[0] = 0;
 }
-void ExtractorSetDataSourceOther(CPU& c) {
-    log("movie: Extractor: SetDataSource from memory or a stream reader is not supported");
-    c.x[0] = kStatusError;
+// Status SetDataSource(const void* buffer, int32_t length)
+void ExtractorSetDataSourceMemory(CPU& c) {
+    std::lock_guard lk(g_lock);
+    Extractor* e = extractor(c.x[0]);
+    const void* buf = reinterpret_cast<const void*>(c.x[1]);
+    const int64_t raw_len = int64_t(c.x[2]);
+    const size_t len = (raw_len > 0 && raw_len < (512ll << 20)) ? size_t(raw_len) : size_t(uint32_t(c.x[2]));
+    if (!e || !buf || !len) return void(c.x[0] = kStatusBadArg);
+    e->path = "<memory>";
+    std::string error;
+    auto f = std::make_unique<mp4::File>();
+    if (!f->open(buf, len, error)) {
+        log("movie: Extractor (memory %zu bytes): %s", len, error.c_str());
+        return void(c.x[0] = kStatusError);
+    }
+    for (const auto& t : f->tracks)
+        log("movie: Extractor (memory %zu bytes) track %s: %zu samples, %.2f s%s, %dx%d, %d Hz x %d", len,
+            t.mime.c_str(), t.samples.size(), double(t.duration_us) / 1e6,
+            t.video ? " (video)" : t.audio ? " (audio)" : "", t.width, t.height, t.sample_rate, t.channels);
+    e->selected.assign(f->tracks.size(), false);
+    e->cursor.assign(f->tracks.size(), 0);
+    e->file = std::move(f);
+    c.x[0] = 0;
+}
+
+// Status SetDataSource(ClientStreamReader* reader, const char* uri)
+// NintendoSDK movie::ClientStreamReader vtable (verified from UE4 SwitchMedia):
+//   vt[0..1]: ~ClientStreamReader (complete / deleting)
+//   vt[2]:    bool Open(const char* stream, void** out_handle)
+//   vt[3]:    size_t ReadAt(void* handle, int64_t offset, void* data, size_t size)
+//   vt[4]:    bool Close(void* handle)
+//   vt[5]:    void GetSize(void* handle, int64_t* out_size)
+void ExtractorSetDataSourceStream(CPU& c) {
+    const uint64_t self = c.x[0];
+    const uint64_t reader = c.x[1];
+    const uint64_t uri_addr = c.x[2];
+    const std::string uri = uri_addr ? std::string(reinterpret_cast<const char*>(uri_addr)) : std::string();
+    {
+        std::lock_guard lk(g_lock);
+        Extractor* e = extractor(self);
+        if (!e) return void(c.x[0] = kStatusBadArg);
+        // Fast path: try direct file/RomFS open if uri is already a loose RomFS path.
+        if (!uri.empty()) {
+            std::string host = guest_to_host_path(uri), error;
+            auto f = std::make_unique<mp4::File>();
+            bool ok = !host.empty() && f->open(host, error);
+            if (!ok) {
+                int aoc = -1;
+                if (const nxi::GameImage::Entry* ie = guest_to_image_entry(uri, &aoc))
+                    ok = f->open(game_image(), ie, error, aoc);
+            }
+            if (ok) {
+                e->path = uri;
+                for (const auto& t : f->tracks)
+                    log("movie: Extractor (stream uri %s) track %s: %zu samples, %.2f s%s, %dx%d", uri.c_str(),
+                        t.mime.c_str(), t.samples.size(), double(t.duration_us) / 1e6,
+                        t.video ? " (video)" : t.audio ? " (audio)" : "", t.width, t.height);
+                e->selected.assign(f->tracks.size(), false);
+                e->cursor.assign(f->tracks.size(), 0);
+                e->file = std::move(f);
+                c.x[0] = 0;
+                return;
+            }
+        }
+    }
+    if (!reader) return void(c.x[0] = kStatusBadArg);
+    const uint64_t vt = ld<uint64_t>(reader);
+    if (!vt) return void(c.x[0] = kStatusError);
+    const uint64_t fn_open = ld<uint64_t>(vt + 16);
+    const uint64_t fn_read = ld<uint64_t>(vt + 24);
+    const uint64_t fn_close = ld<uint64_t>(vt + 32);
+    const uint64_t fn_size = ld<uint64_t>(vt + 40);
+    if (!fn_open || !fn_read || !fn_close || !fn_size) return void(c.x[0] = kStatusError);
+
+    // Call guest ClientStreamReader without holding g_lock.
+    uint64_t handle = 0;
+    c.x[0] = reader;
+    c.x[1] = uri_addr;
+    c.x[2] = reinterpret_cast<uint64_t>(&handle);
+    call(c, fn_open);
+    if ((c.x[0] & 0xFFu) == 0 || !handle) {
+        log("movie: Extractor: ClientStreamReader::Open('%s') failed (ret=%llx handle=%llx)", uri.c_str(),
+            (unsigned long long)c.x[0], (unsigned long long)handle);
+        return void(c.x[0] = kStatusError);
+    }
+
+    int64_t total_size = -1;
+    c.x[0] = reader;
+    c.x[1] = handle;
+    c.x[2] = reinterpret_cast<uint64_t>(&total_size);
+    call(c, fn_size);
+    if (total_size <= 0 || total_size > (128ll << 20)) {
+        log("movie: Extractor: ClientStreamReader::GetSize('%s') invalid (%lld)", uri.c_str(), (long long)total_size);
+        c.x[0] = reader;
+        c.x[1] = handle;
+        call(c, fn_close);
+        return void(c.x[0] = kStatusError);
+    }
+
+    std::vector<uint8_t> buf(static_cast<size_t>(total_size));
+    size_t off = 0;
+    while (off < buf.size()) {
+        const size_t chunk = std::min<size_t>(262144, buf.size() - off);
+        c.x[0] = reader;
+        c.x[1] = handle;
+        c.x[2] = uint64_t(off);
+        c.x[3] = reinterpret_cast<uint64_t>(buf.data() + off);
+        c.x[4] = chunk;
+        call(c, fn_read);
+        size_t got = size_t(c.x[0]);
+        if (!got) break;
+        if (got > chunk) got = chunk;
+        off += got;
+    }
+
+    c.x[0] = reader;
+    c.x[1] = handle;
+    call(c, fn_close);
+
+    if (off < buf.size()) buf.resize(off);
+    std::string error;
+    auto f = std::make_unique<mp4::File>();
+    const size_t nbytes = buf.size();
+    if (!f->open(std::move(buf), error)) {
+        log("movie: Extractor: stream '%s' (%zu/%lld bytes): %s", uri.c_str(), nbytes, (long long)total_size,
+            error.c_str());
+        return void(c.x[0] = kStatusError);
+    }
+    for (const auto& t : f->tracks)
+        log("movie: Extractor (stream '%s', %zu bytes) track %s: %zu samples, %.2f s%s, %dx%d, %d Hz x %d",
+            uri.c_str(), nbytes, t.mime.c_str(), t.samples.size(), double(t.duration_us) / 1e6,
+            t.video ? " (video)" : t.audio ? " (audio)" : "", t.width, t.height, t.sample_rate, t.channels);
+    {
+        std::lock_guard lk(g_lock);
+        Extractor* e = extractor(self);
+        if (!e) return void(c.x[0] = kStatusError);
+        e->path = uri;
+        e->selected.assign(f->tracks.size(), false);
+        e->cursor.assign(f->tracks.size(), 0);
+        e->file = std::move(f);
+    }
+    c.x[0] = 0;
 }
 
 // Status GetTrackCount(int* count)
@@ -1147,10 +1411,18 @@ void ExtractorGetTrackConfiguration(CPU& c) {
     const uint64_t md = c.x[2];
     md_set_str(md, "mime", t.mime.empty() ? std::string("application/octet-stream") : t.mime);
     md_set(md, "max-input-size", int32_t(t.max_sample_size + 4096 + (t.video ? t.max_sample_size / 8 : 0)));
-    if (t.duration_us > 0) md_set64(md, "durationUs", t.duration_us);
+    if (t.duration_us > 0) {
+        md_set64(md, "durationUs", t.duration_us);
+        md_set64(md, "durationUs,", t.duration_us);  // UE4 SwitchMedia audio track key typo
+        uint64_t total_bytes = 0;
+        for (const auto& s : t.samples) total_bytes += s.size;
+        md_set(md, "bit-rate", int32_t((total_bytes * 8'000'000ull) / uint64_t(t.duration_us)));
+    }
     if (t.video) {
         md_set(md, "width", t.width);
         md_set(md, "height", t.height);
+        md_set(md, "stride", t.width);
+        md_set_rect(md, "crop", 0, 0, t.width - 1, t.height - 1);
         md_set(md, "frame-rate", int32_t(t.frame_rate() + 0.5));
     }
     if (t.audio) {
@@ -1182,8 +1454,10 @@ void ExtractorSeekTo(CPU& c) {
     for (size_t k = 0; k < e->file->tracks.size(); k++) {
         const auto& s = e->file->tracks[k].samples;
         size_t pick = 0;
-        for (size_t i = 0; i < s.size() && s[i].time_us <= us; i++)
-            if (s[i].sync) pick = i;
+        if (us > 0) {
+            for (size_t i = 0; i < s.size() && s[i].time_us <= us; i++)
+                if (s[i].sync) pick = i;
+        }
         e->cursor[k] = pick;
     }
     log("movie: Extractor: seek to %.3f s", double(us) / 1e6);
@@ -1213,7 +1487,11 @@ void ExtractorRead(CPU& c) {
     uint8_t* base = reinterpret_cast<uint8_t*>(ld<uint64_t>(c.x[1] + kBufBase));
     const uint64_t cap = ld<uint64_t>(c.x[1] + kBufCapacity);
     if (!base || e->scratch.size() > cap) {
-        log("movie: Extractor: a %zu-byte sample does not fit a %llu-byte buffer", e->scratch.size(), (unsigned long long)cap);
+        int64_t t0 = (e->file->tracks.size() > 0 && e->cursor[0] < e->file->tracks[0].samples.size()) ? e->file->tracks[0].samples[e->cursor[0]].time_us : -999999;
+        int64_t t1 = (e->file->tracks.size() > 1 && e->cursor[1] < e->file->tracks[1].samples.size()) ? e->file->tracks[1].samples[e->cursor[1]].time_us : -999999;
+        log("movie: Extractor: a %zu-byte sample (track %d, c0=%zu t0=%lld, c1=%zu t1=%lld) does not fit a %llu-byte buffer",
+            e->scratch.size(), k, e->cursor.size() > 0 ? e->cursor[0] : 0, (long long)t0,
+            e->cursor.size() > 1 ? e->cursor[1] : 0, (long long)t1, (unsigned long long)cap);
         return void(c.x[0] = kStatusBadArg);
     }
     std::memcpy(base, e->scratch.data(), e->scratch.size());
@@ -1250,7 +1528,18 @@ void ExtractorGetSampleMetaData(CPU& c) {
     Extractor* e = extractor(c.x[0]);
     const int k = e && e->file ? e->current() : -1;
     if (k < 0) return void(c.x[0] = kStatusEndOfStream);
-    md_set(c.x[1], "is-sync-frame", e->file->tracks[k].samples[e->cursor[k]].sync ? 1 : 0);
+    const mp4::Track& t = e->file->tracks[k];
+    const size_t idx = e->cursor[k];
+    md_set(c.x[1], "is-sync-frame", t.samples[idx].sync ? 1 : 0);
+    // Constant per-frame duration (PTS differences jump on H.264 B-frames in decode order).
+    int64_t dur_us = 0;
+    if (t.samples.size() > 0 && t.duration_us > 0)
+        dur_us = t.duration_us / int64_t(t.samples.size());
+    else if (t.video)
+        dur_us = 33333;
+    else if (t.audio && t.sample_rate > 0)
+        dur_us = (1024ll * 1000000ll) / t.sample_rate;
+    if (dur_us > 0) md_set64(c.x[1], "durationUs", dur_us);
     c.x[0] = 0;
 }
 
@@ -1460,7 +1749,7 @@ NX_HLE("_ZN5movie9ExtractorC1ENS_13ContainerTypeENS_9CacheSizeE", ExtractorCtor)
 NX_HLE("movie::Extractor::~Extractor", ExtractorDtor);
 NX_HLE("movie::Extractor::~Extractor (deleting)", ExtractorDeletingDtor);
 NX_HLE("movie::Extractor::SetDataSource", ExtractorSetDataSource);
-NX_HLE("movie::Extractor::SetDataSource (memory)", ExtractorSetDataSourceOther);
+NX_HLE("movie::Extractor::SetDataSource (memory)", ExtractorSetDataSourceMemory);
 NX_HLE("movie::Extractor::GetTrackCount", ExtractorGetTrackCount);
 NX_HLE("movie::Extractor::GetTrackConfiguration", ExtractorGetTrackConfiguration);
 NX_HLE("movie::Extractor::SelectTrack", ExtractorSelectTrack);
@@ -1472,7 +1761,7 @@ NX_HLE("movie::Extractor::Advance", ExtractorAdvance);
 NX_HLE("movie::Extractor::GetSampleTime", ExtractorGetSampleTime);
 NX_HLE("movie::Extractor::GetSampleMetaData", ExtractorGetSampleMetaData);
 NX_HLE("movie::Extractor::GetBufferedRange", ExtractorGetBufferedRange);
-NX_HLE("movie::Extractor::SetDataSource (stream)", ExtractorSetDataSourceOther);
+NX_HLE("movie::Extractor::SetDataSource (stream)", ExtractorSetDataSourceStream);
 NX_HLE("_ZN5movie6BufferC1Ev", BufferCtor);
 NX_HLE("_ZN5movie6BufferD1Ev", BufferDtor);
 NX_HLE("_ZN5movie6Buffer18SetDataAndCapacityEPvm", BufferSetDataAndCapacity);

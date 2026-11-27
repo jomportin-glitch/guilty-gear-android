@@ -16,7 +16,7 @@ using namespace nx::vk;
 
 namespace {
 
-constexpr uint32_t kSlots = 8, kParts = 8;
+constexpr uint32_t kSlots = 12, kParts = 8;
 VkQueryPool g_pools[kSlots] = {};
 double g_period_ns = 1.0;
 double g_busy_ns = 0, g_span_ns = 0;

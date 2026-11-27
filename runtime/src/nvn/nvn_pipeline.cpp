@@ -269,10 +269,28 @@ bool descriptor_layout_counts(VkDescriptorSetLayout layout, uint32_t (&out)[16])
 
 const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages) {
     static std::map<std::vector<const ShaderInfo*>, ProgramLayout> cache;
-    static const std::pair<const std::vector<const ShaderInfo*>, ProgramLayout>* last = nullptr;  // entries stay
-    if (last && last->first == stages) return last->second;  // runs of draws use one program
-    auto it = cache.find(stages);
-    if (it != cache.end()) return (last = &*it)->second;
+    // Fast 256-slot direct-mapped cache for 1- or 2-stage shader combinations (99.9% of draws & dispatches).
+    struct PlFast {
+        const ShaderInfo* a = nullptr;
+        const ShaderInfo* b = nullptr;
+        const ProgramLayout* pl = nullptr;
+    };
+    static PlFast fast[256];
+    const size_t nst = stages.size();
+    if (nst == 1 || nst == 2) {
+        const ShaderInfo* a = stages[0];
+        const ShaderInfo* b = nst == 2 ? stages[1] : nullptr;
+        PlFast& slot = fast[((uintptr_t(a) >> 5) ^ (uintptr_t(b) >> 3)) & 255u];
+        if (slot.pl && slot.a == a && slot.b == b) return *slot.pl;
+        auto it = cache.find(stages);
+        if (it != cache.end()) {
+            slot = {a, b, &it->second};
+            return it->second;
+        }
+    } else {
+        auto it = cache.find(stages);
+        if (it != cache.end()) return it->second;
+    }
     std::map<uint32_t, VkDescriptorSetLayoutBinding> sets[4];
     for (const ShaderInfo* s : stages)
         for (const DescriptorBinding& b : s->refl.bindings) {
@@ -307,10 +325,49 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
             if (n < 64 && dynamic >> n & 1) b.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         pl.dynamic = dynamic;
     }
+    static const bool use_templates = [] {
+        const char* e = std::getenv("NX_DESC_TEMPLATES");
+        bool ok = !(e && e[0] == '0') && p_vkCreateDescriptorUpdateTemplate && p_vkUpdateDescriptorSetWithTemplate;
+        if (ok) log("nvn/vk: descriptor update templates enabled");
+        return ok;
+    }();
     for (int k = 0; k < 4; k++) {
         std::vector<VkDescriptorSetLayoutBinding> v;
         for (auto& [n, b] : sets[k]) v.push_back(b);
         pl.sets[k] = set_layout(v);
+        std::memset(pl.template_slot[k], 0xFF, sizeof pl.template_slot[k]);
+        if (use_templates && !v.empty() && v.size() <= 64) {
+            bool ok = true;
+            std::vector<VkDescriptorUpdateTemplateEntry> entries;
+            entries.reserve(v.size());
+            for (const auto& b : v) {
+                if (b.binding >= 64 || b.descriptorCount != 1) {
+                    ok = false;
+                    break;
+                }
+                uint32_t slot = uint32_t(entries.size());
+                pl.template_slot[k][b.binding] = uint8_t(slot);
+                VkDescriptorUpdateTemplateEntry e{};
+                e.dstBinding = b.binding;
+                e.dstArrayElement = 0;
+                e.descriptorCount = 1;
+                e.descriptorType = b.descriptorType;
+                e.offset = size_t(slot) * 24u;  // sizeof(DescSlot) == 24
+                e.stride = 24u;
+                entries.push_back(e);
+            }
+            if (ok) {
+                VkDescriptorUpdateTemplateCreateInfo tci{VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO};
+                tci.descriptorUpdateEntryCount = uint32_t(entries.size());
+                tci.pDescriptorUpdateEntries = entries.data();
+                tci.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
+                tci.descriptorSetLayout = pl.sets[k];
+                if (p_vkCreateDescriptorUpdateTemplate(vk_device(), &tci, nullptr, &pl.templates[k]) == VK_SUCCESS)
+                    pl.template_count[k] = uint32_t(entries.size());
+                else
+                    pl.templates[k] = VK_NULL_HANDLE;
+            }
+        }
     }
     VkPipelineLayoutCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     ci.setLayoutCount = 4;
@@ -1006,8 +1063,9 @@ bool sampled_ready_tex(Texture& t) {
     if (t.dirty && !t.image->rendered) return g_not_ready[1]++, false;
     if (t.has_writes.load(std::memory_order_acquire)) return g_not_ready[2]++, false;  // no lock (nvn.h)
     const GpuImage& img = *t.image;
-    bool ok = img.rendered ? img.layout == VK_IMAGE_LAYOUT_GENERAL
-                           : img.uploaded && img.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const VkImageLayout want = (img.rendered && !use_optimal_layout(img)) ? VK_IMAGE_LAYOUT_GENERAL
+                                                                          : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    bool ok = img.rendered ? img.layout == want : img.uploaded && img.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     if (!ok) g_not_ready[img.rendered ? 3 : !img.uploaded ? 4 : 5]++;
     return ok;
 }
@@ -1109,7 +1167,8 @@ void preupload_flushed_textures(VkCommandBuffer cb) {
 
 VkImageView sampled_view_ready(VkCommandBuffer cb, const Texture& t, GpuImage& img, const ImageShape& shape,
                                const ViewInfo* view, VkImageLayout* layout) {
-    *layout = img.rendered ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const bool keep_general = img.rendered && (!use_optimal_layout(img) || replay::is_feedback_image(&img));
+    *layout = keep_general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     static const bool pool_any = std::getenv("NX_POOL_SWIZZLE_ANY") != nullptr;
     ViewInfo vi = view ? *view : ViewInfo{};
     if (!vi.swizzle && !img.alpha_from_r) {
@@ -1142,7 +1201,8 @@ VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape&
                                           (unsigned long long)no_image, (unsigned long long)incompatible);
         return dummy_view(cb, shape);
     }
-    *layout = img->rendered ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const bool keep_general = img->rendered && (!use_optimal_layout(*img) || replay::is_feedback_image(img));
+    *layout = keep_general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     transition(cb, *img, *layout);
     // The swizzle belongs to the texture (its builder, or its pool view), not to the image: an image may be shared
     // with or inherited from another texture over the same memory (#36, #42), whose swizzle differs. With the
@@ -1255,6 +1315,7 @@ void forget_image_views(const GpuImage& img) {
         }
     };
     forget_framebuffers(img.view);  // nvn_renderpass.cpp (attachments may use the whole-image view)
+    replay::handles_invalidate();
     drop(g_sampled_views, std::make_tuple(img.image, VkImageViewType(0), 0u, uint64_t(0), uint64_t(0)));
     for (ViewHit& h : g_view_hits)
         if (std::get<0>(h.key) == img.image) h = {};

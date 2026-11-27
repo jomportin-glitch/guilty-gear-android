@@ -157,6 +157,20 @@ bool ubwc_flags() {
     return on;
 }
 
+// NX_OPTIMAL_LAYOUTS=1: keep single-mip, single-layer non-storage render targets in optimal layouts
+// (COLOR_ATTACHMENT_OPTIMAL / DEPTH_STENCIL_ATTACHMENT_OPTIMAL / SHADER_READ_ONLY_OPTIMAL / TRANSFER_DST_OPTIMAL)
+// instead of GENERAL so Adreno keeps UBWC framebuffer compression active across passes. Feedback loops (an image both
+// attached and sampled in the same draw) fall back to GENERAL automatically.
+bool optimal_layouts() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_OPTIMAL_LAYOUTS");
+        bool v = e && e[0] == '1';
+        if (v) log("nvn/vk: optimal render-target layouts enabled (NX_OPTIMAL_LAYOUTS=1)");
+        return v;
+    }();
+    return on;
+}
+
 namespace {
 bool g_upload_ring_cached = false;
 }  // namespace

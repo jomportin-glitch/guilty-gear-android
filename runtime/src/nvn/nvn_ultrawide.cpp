@@ -232,17 +232,48 @@ float res_scale_factor() {
     return s;
 }
 
+float capture_scale_factor() {
+    static const float s = [] {
+        if (uw_on()) return 1.0f;
+        if (const char* e = std::getenv("NX_CAPTURE_SCALE"); e && *e) {
+            float v = float(std::atof(e));
+            if (v >= 0.4f && v < 0.999f) {
+                log("nvn: capture_scale: %.4f (NX_CAPTURE_SCALE)", double(v));
+                return v;
+            }
+        }
+        return 1.0f;
+    }();
+    return s;
+}
+
 bool res_scale_texture(Texture& t) {
-    const float s = res_scale_factor();
-    if (s >= 0.999f) return false;
-    // Scale 16:9 2D render targets & display/UAV textures in [320x180 .. 1920x1080] (must have DISPLAY=1, IMAGE=4,
-    // or COMPRESSIBLE=8; never pitch-linear CPU planes, never block-compressed assets, never 3D/cubemap/shadow maps).
+    float s = res_scale_factor();
+    bool is_capture = false;
+    if (s >= 0.999f) {
+        s = capture_scale_factor();
+        if (s >= 0.999f) return false;
+        is_capture = true;
+    }
+    // Scale 2D render targets & display/UAV textures (must have DISPLAY=1, IMAGE=4, or COMPRESSIBLE=8; never
+    // pitch-linear CPU planes, never block-compressed assets, never 3D/cubemap/shadow maps).
     if (t.target != 1 || t.stride != 0 || !(t.flags & 0x0D) || t.width < 320 || t.height < 180 ||
         t.width > 1920 || t.height > 1080)
         return false;
     if (is_compressed_nvn_fmt(t.format)) return false;
-    double r = double(t.width) / double(t.height);
-    if (std::fabs(r - k169) / k169 > 0.04) return false;
+    if (is_capture) {
+        // Offscreen Character Select SceneCapture2D portrait targets (1280x1024 / 1088x1024 + paired 640x512 / 544x512,
+        // and 1024x1024 f0x9a), heavy-stage 512x512 RGBA16F reflection targets (f0x2e), and 1024x1024 shadow depth map
+        // (f0x34 -> 512x512); never touch 16:9 1280x720 / 1088x612 main gameplay or UI targets.
+        const bool match_54 = (t.height == 1024 && (t.width == 1280 || t.width == 1088)) ||
+                              (t.height == 512 && (t.width == 640 || t.width == 544));
+        const bool match_sq = (t.width == 1024 && t.height == 1024 && (t.format == 0x9a || t.format == 0x34)) ||
+                              (t.width == 512 && t.height == 512 && t.format == 0x2e);
+        if (!match_54 && !match_sq) return false;
+    } else {
+        double r = double(t.width) / double(t.height);
+        if (std::fabs(r - k169) / k169 > 0.04) return false;
+    }
     uint32_t nw = std::max(1u, uint32_t(std::lround(double(t.width) * double(s))));
     uint32_t nh = std::max(1u, uint32_t(std::lround(double(t.height) * double(s))));
     static std::map<std::string, int> seen;

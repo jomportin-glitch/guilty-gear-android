@@ -53,6 +53,10 @@ struct ProgramLayout {
     // Set 0 bindings (< 64) that are UNIFORM_BUFFER_DYNAMIC: their ring offset goes with vkCmdBindDescriptorSets, so
     // the set depends only on which buffers and sizes it names (the set cache, nvn_sets.cpp). NX_DYNAMIC_UBO=0: none.
     uint64_t dynamic = 0;
+    // Vulkan 1.1 descriptor update templates (one per set when all bindings < 64 with count 1).
+    VkDescriptorUpdateTemplate templates[4] = {};
+    uint32_t template_count[4] = {};
+    uint8_t template_slot[4][64] = {};  // binding -> slot index in flat 24-byte DescSlot array (0xFF = unused)
 };
 const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages);
 

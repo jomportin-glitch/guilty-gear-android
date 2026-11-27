@@ -130,9 +130,18 @@ void purge_incarnations(uint64_t upto) {
 
 namespace {
 std::atomic<uint64_t> g_floor{UINT64_MAX};  // the last replay's mark (everything, until a replay sets one)
+uint64_t g_hc_last_mark = 0;
+uint64_t g_hc_epoch = 1;
+uint64_t g_hc_tid_gen[4096] = {};
+uint64_t g_hc_sid_gen[512] = {};
+uint64_t g_hc_tex_gen[4096] = {};
 }
 uint64_t current_epoch() { return g_epoch.load(std::memory_order_acquire); }
 uint64_t replay_floor() { return g_floor.load(std::memory_order_acquire); }
+uint64_t handle_cache_epoch() { return g_hc_epoch; }
+uint64_t handle_cache_tid_gen(uint32_t tid) { return g_hc_tid_gen[tid & 4095u]; }
+uint64_t handle_cache_sid_gen(uint32_t sid) { return g_hc_sid_gen[sid & 511u]; }
+uint64_t handle_cache_tex_gen(uint64_t texture) { return g_hc_tex_gen[(texture >> 6) & 4095u]; }
 
 // The mark is the epoch at which the submit's command lists ended recording, not the submit's start: the game's
 // recording thread runs ahead of the submit thread (by more than a frame when our replay is slower than 60 fps), so by
@@ -146,13 +155,42 @@ ReplayScope::ReplayScope(uint64_t lists_epoch) {
     }
     static const bool at_submit = std::getenv("NX_MARK_AT_SUBMIT") != nullptr;
     uint64_t now;
+    uint64_t mark = 0;
     {
         std::shared_lock lk(objects_lock());  // orders the mark against the recorded changes (made under the lock alone)
         now = g_epoch.load(std::memory_order_acquire);
+        mark = lists_epoch && !at_submit ? std::min(lists_epoch, now) : now;
+        uint64_t floor = g_floor.load();
+        if (floor != UINT64_MAX && mark < floor) mark = floor;  // never back: older records are gone
+        // Advance fine-grained handle-cache generations for only the slots/textures that changed in (prev, mark].
+        const uint64_t prev = g_hc_last_mark;
+        if (prev == 0 || mark < prev) {
+            g_hc_epoch++;
+        } else if (mark > prev) {
+            for (const auto& [k, v] : g_pool_changes) {
+                for (const auto& [ep, _] : v)
+                    if (ep > prev && ep <= mark) {
+                        g_hc_tid_gen[k.second & 4095u]++;
+                        break;
+                    }
+            }
+            for (const auto& [k, v] : g_sampler_changes) {
+                for (const auto& [ep, _] : v)
+                    if (ep > prev && ep <= mark) {
+                        g_hc_sid_gen[k.second & 511u]++;
+                        break;
+                    }
+            }
+            for (const auto& [guest, v] : g_retired) {
+                for (const auto& [ep, _] : v)
+                    if (ep > prev && ep <= mark) {
+                        g_hc_tex_gen[(guest >> 6) & 4095u]++;
+                        break;
+                    }
+            }
+        }
+        g_hc_last_mark = mark;
     }
-    uint64_t mark = lists_epoch && !at_submit ? std::min(lists_epoch, now) : now;
-    uint64_t floor = g_floor.load();
-    if (floor != UINT64_MAX && mark < floor) mark = floor;  // never back: older records are gone
     g_floor = mark;
     drain_objects();
     t_replay_mark = mark;

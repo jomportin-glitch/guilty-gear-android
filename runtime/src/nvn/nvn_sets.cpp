@@ -15,6 +15,10 @@
 #include "nvn_draw_state.h"
 #include "nvn_ultrawide.h"
 
+namespace nx::nvn {
+uint64_t frame_recording_serial();  // nvn_frames.cpp
+}
+
 namespace nx::nvn::replay {
 
 using namespace nx::vk;
@@ -152,6 +156,7 @@ namespace {
 struct HandleSlot {
     uint64_t generation = 0;  // g_handle_generation when filled
     uint64_t handle = 0, texture_pool = 0, sampler_pool = 0;  // the key (handle: its 32 bits)
+    uint64_t tid_gen = 0, sid_gen = 0, tex_gen = 0, mark = 0;
     uint64_t texture = 0;       // as lookup_handle gives it
     Texture* object = nullptr;  // get<Texture>(texture)
     bool has_sampler = false;
@@ -164,32 +169,51 @@ struct HandleSlot {
 };
 constexpr uint32_t kHandleSlots = 8192;  // UE4 combat frames can exceed 1024 distinct handle pairs
 HandleSlot g_handle_slots[kHandleSlots];
-uint64_t g_handle_generation = 1, g_handle_mark = 0;
+uint64_t g_handle_generation = 1, g_handle_epoch = 0;
 uint32_t g_handle_used = 0;
 uint64_t g_handle_hits = 0, g_handle_misses = 0, g_sets_skipped = 0;
 
 void handles_reset() { g_handle_generation++, g_handle_used = 0; }
 
-// The slot of `handle` in the bound pools, filled on first use; null without a replay mark (NX_TEXTURE_RACE_OLD: a
-// lookup then answers as of now) or with NX_DRAW_SLOW. Valid until the next call.
+// The slot of `handle` in the bound pools, filled on first use and kept warm across submits using fine-grained
+// per-slot generations (nvn_incarnation.cpp); null without a replay mark or with NX_DRAW_SLOW.
 HandleSlot* handle_slot(uint64_t handle) {
     uint64_t mark = t_replay_mark;
     if (!mark || draw_slow(kSlowHandles)) return nullptr;
-    if (mark != g_handle_mark || g_handle_used > kHandleSlots / 2) handles_reset(), g_handle_mark = mark;
+    const uint64_t ep = handle_cache_epoch();
+    if (ep != g_handle_epoch || g_handle_used > kHandleSlots * 3 / 4) handles_reset(), g_handle_epoch = ep;
     handle &= 0xFFFFFFFFull;  // 20 bits of texture id, 12 of sampler id
+    uint32_t sid = 0;
+    const uint32_t tid = handle_texture(handle, &sid);
+    const uint64_t tgen = handle_cache_tid_gen(tid);
+    const uint64_t sgen = handle_cache_sid_gen(sid);
     uint64_t tp = g_state.texture_pool, sp = g_state.sampler_pool;
     uint64_t h = (handle + 1) * 0x9E3779B97F4A7C15ull ^ tp * 0xC2B2AE3D27D4EB4Full ^ sp * 0x165667B19E3779F9ull;
     for (uint32_t k = uint32_t(h >> 40);; k++) {
         HandleSlot& s = g_handle_slots[k & (kHandleSlots - 1)];
         if (s.generation == g_handle_generation) {
             if (s.handle != handle || s.texture_pool != tp || s.sampler_pool != sp) continue;
-            g_handle_hits++;
+            if (s.tid_gen == tgen && s.sid_gen == sgen &&
+                (s.texture ? (s.tex_gen == handle_cache_tex_gen(s.texture)) : (s.mark == mark))) {
+                g_handle_hits++;
+                return &s;
+            }
+            // Slot or texture changed since cached: refresh in place without wasting another table slot.
+            s = HandleSlot{};
+            s.generation = g_handle_generation, s.handle = handle, s.texture_pool = tp, s.sampler_pool = sp;
+            s.tid_gen = tgen, s.sid_gen = sgen, s.mark = mark;
+            lookup_handle(handle, s.texture, s.sampler, &s.view, &s.has_sampler);
+            s.object = s.texture ? get<Texture>(s.texture) : nullptr;
+            s.tex_gen = s.texture ? handle_cache_tex_gen(s.texture) : 0;
+            g_handle_misses++;
             return &s;
         }
         s = HandleSlot{};
         s.generation = g_handle_generation, s.handle = handle, s.texture_pool = tp, s.sampler_pool = sp;
+        s.tid_gen = tgen, s.sid_gen = sgen, s.mark = mark;
         lookup_handle(handle, s.texture, s.sampler, &s.view, &s.has_sampler);
         s.object = s.texture ? get<Texture>(s.texture) : nullptr;
+        s.tex_gen = s.texture ? handle_cache_tex_gen(s.texture) : 0;
         g_handle_used++, g_handle_misses++;
         return &s;
     }
@@ -215,6 +239,15 @@ constexpr size_t kBlocks = 64;  // more distinct ones in a submit: copied per dr
 std::vector<std::unique_ptr<SupportBlock>> g_support;
 std::vector<std::unique_ptr<ConstantsBlock>> g_constants;
 size_t g_support_used = 0, g_constants_used = 0;
+struct LastSupport {
+    bool valid = false;
+    float width = 0, height = 0, tscale = 1.0f;
+    uint64_t mask = 0;
+    int32_t count = 0;
+    VkDescriptorBufferInfo info{};
+} g_last_support;
+bool g_zero_valid = false;
+Upload g_zero_upload{};
 
 void fill_support_buffer(SupportBuffer& sb, float width, float height, float tscale, uint64_t scaled_tex_mask,
                          int32_t frag_tex_count) {
@@ -454,21 +487,28 @@ std::unordered_map<BufferViewKey, VkBufferView, BufferViewKeyHash> g_submit_buff
 std::unordered_map<BufferViewKey, VkBufferView, BufferViewKeyHash> g_cached_buffer_views;  // persistent for cache blocks
 
 VkBufferView texel_buffer_view(VkCommandBuffer cb, uint64_t texture, const ViewInfo* view, const ImageShape& shape,
-                               bool storage, bool write_back, const Texture* tex_hint = nullptr) {
+                               bool storage, bool write_back, const Texture* tex_hint = nullptr,
+                               bool* out_persistent = nullptr) {
     const Texture* t = tex_hint ? tex_hint : (texture ? get<Texture>(texture) : nullptr);
     const uint8_t* p = nullptr;
     uint64_t size = 0;
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     uint32_t bpp = 4;
-    if (!texel_buffer_range(t, view, shape, storage, p, size, fmt, bpp))
+    if (!texel_buffer_range(t, view, shape, storage, p, size, fmt, bpp)) {
+        if (out_persistent) *out_persistent = true;
         return dummy_texel_buffer_view(fmt);
+    }
     VkDescriptorBufferInfo bi = buffer_of(cb, p, size, std::max<uint64_t>(64, bpp), write_back, true);
     uint64_t max_bytes = max_texel_elements() * bpp;
     uint64_t range = std::min(bi.range, max_bytes);
     range = (range / bpp) * bpp;
-    if (!bi.buffer || range < bpp) return dummy_texel_buffer_view(fmt);
+    if (!bi.buffer || range < bpp) {
+        if (out_persistent) *out_persistent = true;
+        return dummy_texel_buffer_view(fmt);
+    }
     BufferViewKey key{bi.buffer, bi.offset, range, fmt};
-    const bool persistent = cache_owns_buffer(bi.buffer);
+    const bool persistent = cache_owns_buffer(bi.buffer) || written_owns_buffer(bi.buffer);
+    if (out_persistent) *out_persistent = persistent;
     auto& table = persistent ? g_cached_buffer_views : g_submit_buffer_views;
     if (auto it = table.find(key); it != table.end()) return it->second;
     VkBufferViewCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
@@ -482,10 +522,12 @@ VkBufferView texel_buffer_view(VkCommandBuffer cb, uint64_t texture, const ViewI
         if (errs++ < 16)
             log("nvn/vk: vkCreateBufferView failed (fmt %d off %llu range %llu)", int(fmt),
                 (unsigned long long)bi.offset, (unsigned long long)range);
+        if (out_persistent) *out_persistent = true;
         return dummy_texel_buffer_view(fmt);
     }
     if (persistent) {
         if (g_cached_buffer_views.size() >= 4096) {
+            sets_invalidate_persistent();
             for (auto& [k, old_v] : g_cached_buffer_views) defer_buffer_view(old_v);
             g_cached_buffer_views.clear();
         }
@@ -514,20 +556,21 @@ struct Descriptors {
     std::vector<VkBufferView> buffer_views;
     std::vector<SetWrite> key;  // scratch for the set cache
     uint8_t written_sets = 0;          // bit k: at least one write targets set k
+    uint8_t new_sets = 0;              // bit k: set k was newly allocated and needs descriptor writes
+    uint8_t ephemeral_sets = 0;        // bit k: set k uses a submit-only VkBufferView (cannot persist across frames)
     uint64_t dynamic = 0;              // set 0 bindings given a dynamic offset (ProgramLayout::dynamic)
     uint32_t dynamic_offset[64] = {};  // their ring offsets, by binding
 };
 Descriptors g_sets;
 
 // The set cache (docs/nvn/android-perf/PLAN.md R3): a set with the same layout and the same writes as one made earlier
-// in this submit is that set. Every draw allocated and wrote up to four sets (~1,500 allocations and ~5,000 writes per
-// course frame), most of it driver time on Adreno; texture sets repeat across the draws of a material, and buffer sets
-// whenever dedup gave the same ring offsets. Sets come from the submit's pool and are reset with it, so entries live
-// one submit (sets_begin_submit). The writes are compared in full, not by hash only. NX_SET_CACHE=0: off.
+// in this submit is that set. Sets whose writes reference only immortal buffers (the upload ring and buffer cache
+// blocks) and live sampled VkImageViews + VkSamplers live in a cross-frame persistent pool (`g_pset_cache`) so steady-
+// state draws avoid hundreds of vkAllocateDescriptorSets + vkUpdateDescriptorSetWithTemplate calls per frame.
 struct CachedSet {
     uint64_t generation = 0, hash = 0;
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
-    uint32_t at = 0, n = 0;  // its writes in g_set_arena
+    uint32_t at = 0, n = 0;  // its writes in arena
     VkDescriptorSet set = VK_NULL_HANDLE;
 };
 constexpr uint32_t kSetSlots = 32768;
@@ -535,6 +578,79 @@ CachedSet g_set_cache[kSetSlots];
 std::vector<SetWrite> g_set_arena;
 uint64_t g_set_generation = 1, g_set_hits = 0, g_set_misses = 0;
 uint32_t g_set_used = 0;
+
+constexpr uint32_t kPSetSlots = 32768;
+constexpr uint32_t kPSetMax = 14000;
+CachedSet g_pset_cache[kPSetSlots];
+std::vector<SetWrite> g_pset_arena;
+uint64_t g_pset_generation = 1, g_pset_hits = 0, g_pset_misses = 0;
+uint32_t g_pset_used = 0;
+VkDescriptorPool g_ppool = VK_NULL_HANDLE;
+struct RetiredPPool {
+    uint64_t serial = 0;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+};
+std::vector<RetiredPPool> g_retired_ppools;
+
+bool persistent_sets_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_PERSISTENT_SETS");
+        return !(e && e[0] == '0');
+    }();
+    return on && async_gpu();
+}
+
+void retire_persistent_pool() {
+    if (g_ppool) {
+        g_retired_ppools.push_back({frame_recording_serial(), g_ppool});
+        g_ppool = VK_NULL_HANDLE;
+    }
+    g_pset_generation++;
+    g_pset_used = 0;
+    g_pset_arena.clear();
+}
+
+void drain_retired_ppools(uint64_t done) {
+    if (g_retired_ppools.empty()) return;
+    VkDevice d = vk_device();
+    size_t kept = 0;
+    for (const RetiredPPool& rp : g_retired_ppools) {
+        if (rp.serial <= done) {
+            if (rp.pool) p_vkDestroyDescriptorPool(d, rp.pool, nullptr);
+        } else {
+            g_retired_ppools[kept++] = rp;
+        }
+    }
+    g_retired_ppools.resize(kept);
+}
+
+VkDescriptorSet alloc_persistent_set(VkDescriptorSetLayout layout) {
+    if (!g_ppool) {
+        VkDescriptorPoolSize sizes[] = {
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 65536},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 65536},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16384},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 65536},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 4096},
+            {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 4096},
+        };
+        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dpi.maxSets = 16384;
+        dpi.poolSizeCount = uint32_t(sizeof sizes / sizeof sizes[0]);
+        dpi.pPoolSizes = sizes;
+        if (p_vkCreateDescriptorPool(vk_device(), &dpi, nullptr, &g_ppool) != VK_SUCCESS) {
+            g_ppool = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+    }
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = g_ppool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &layout;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (p_vkAllocateDescriptorSets(vk_device(), &ai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return set;
+}
 
 bool set_cache_on() {
     static const bool on = [] {
@@ -554,22 +670,35 @@ uint64_t handle_bits(H h) {
 // d.sets from the cache or newly made, the writes of the cached ones dropped and the rest pointed at their new sets.
 void resolve_sets(const ProgramLayout& layout) {
     Descriptors& d = g_sets;
+    d.new_sets = 0;
     bool any_hit = false, any_miss = false;
+    const bool allow_persist = persistent_sets_on();
+    const VkBuffer ring_buf = allow_persist ? frame_ring_buffer() : VK_NULL_HANDLE;
     for (uint32_t k = 0; k < 4; k++) {
         d.sets[k] = VK_NULL_HANDLE;
         if (!(d.written_sets >> k & 1)) continue;
         d.key.clear();
+        bool persist = allow_persist && !(d.ephemeral_sets >> k & 1u);
         uint64_t h = handle_bits(layout.sets[k]) * 0x9E3779B97F4A7C15ull;
         auto push_write = [&](const VkWriteDescriptorSet& w) {
             SetWrite e;
             e.binding = w.dstBinding, e.type = uint32_t(w.descriptorType);
-            if (w.pBufferInfo)
+            if (w.pBufferInfo) {
                 e.a = handle_bits(w.pBufferInfo->buffer), e.b = w.pBufferInfo->offset, e.c = w.pBufferInfo->range;
-            else if (w.pImageInfo)
+                if (persist) {
+                    const VkBuffer buf = w.pBufferInfo->buffer;
+                    if (!buf || (buf != ring_buf && !cache_owns_buffer(buf) && !written_owns_buffer(buf)))
+                        persist = false;
+                }
+            } else if (w.pImageInfo) {
                 e.a = handle_bits(w.pImageInfo->imageView), e.b = handle_bits(w.pImageInfo->sampler),
                 e.c = uint64_t(w.pImageInfo->imageLayout);
-            else if (w.pTexelBufferView)
+                if (persist && w.descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) persist = false;
+            } else if (w.pTexelBufferView) {
                 e.a = handle_bits(*w.pTexelBufferView);
+            } else {
+                persist = false;
+            }
             h = (h ^ (uint64_t(e.binding) << 32 | e.type)) * 0x100000001B3ull, h ^= h >> 31;
             h = (h ^ e.a) * 0x100000001B3ull, h ^= h >> 31;
             h = (h ^ e.b) * 0x100000001B3ull, h ^= h >> 31;
@@ -585,6 +714,59 @@ void resolve_sets(const ProgramLayout& layout) {
                 if (d.set_index[i] == k) push_write(d.writes[i]);
         }
         if (d.key.empty()) continue;
+        if (persist) {
+            CachedSet* pslot = nullptr;
+            for (uint32_t probe = uint32_t(h >> 32);; probe++) {
+                CachedSet& c = g_pset_cache[probe & (kPSetSlots - 1)];
+                if (c.generation != g_pset_generation) {
+                    pslot = &c;
+                    break;
+                }
+                if (c.hash == h && c.layout == layout.sets[k] && c.n == d.key.size() &&
+                    std::memcmp(&g_pset_arena[c.at], d.key.data(), d.key.size() * sizeof(SetWrite)) == 0) {
+                    d.sets[k] = c.set, g_pset_hits++, any_hit = true;
+                    break;
+                }
+            }
+            if (d.sets[k]) continue;
+            if (g_pset_used >= kPSetMax) {
+                retire_persistent_pool();
+                pslot = nullptr;
+            }
+            VkDescriptorSet pset = alloc_persistent_set(layout.sets[k]);
+            if (!pset && g_pset_used > 0) {
+                retire_persistent_pool();
+                pslot = nullptr;
+                pset = alloc_persistent_set(layout.sets[k]);
+            }
+            if (pset) {
+                any_miss = true;
+                d.sets[k] = pset;
+                d.new_sets |= uint8_t(1u << k);
+                g_pset_misses++;
+                if (!d.set_overflow) {
+                    const uint32_t n = d.set_n[k];
+                    const uint16_t* idxs = d.set_writes[k];
+                    for (uint32_t j = 0; j < n; j++) d.writes[idxs[j]].dstSet = pset;
+                } else {
+                    for (size_t i = 0; i < d.writes.size(); i++)
+                        if (d.set_index[i] == k) d.writes[i].dstSet = pset;
+                }
+                if (!pslot) {
+                    for (uint32_t probe = uint32_t(h >> 32);; probe++) {
+                        CachedSet& c = g_pset_cache[probe & (kPSetSlots - 1)];
+                        if (c.generation != g_pset_generation) {
+                            pslot = &c;
+                            break;
+                        }
+                    }
+                }
+                *pslot = {g_pset_generation, h, layout.sets[k], uint32_t(g_pset_arena.size()), uint32_t(d.key.size()), pset};
+                g_pset_arena.insert(g_pset_arena.end(), d.key.begin(), d.key.end());
+                g_pset_used++;
+                continue;
+            }
+        }
         CachedSet* slot = nullptr;
         for (uint32_t probe = uint32_t(h >> 32);; probe++) {
             CachedSet& c = g_set_cache[probe & (kSetSlots - 1)];
@@ -601,6 +783,7 @@ void resolve_sets(const ProgramLayout& layout) {
         if (d.sets[k]) continue;
         any_miss = true;
         d.sets[k] = descriptor_set(layout.sets[k]), g_set_misses++;
+        d.new_sets |= uint8_t(1u << k);
         if (!d.set_overflow) {
             const uint32_t n = d.set_n[k];
             const uint16_t* idxs = d.set_writes[k];
@@ -649,6 +832,7 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
         d.writes.clear(), d.set_index.clear(), d.buffers.clear(), d.images.clear(), d.buffer_views.clear();
     d.dynamic = 0;
     d.written_sets = 0;
+    d.ephemeral_sets = 0;
     d.set_n[0] = d.set_n[1] = d.set_n[2] = d.set_n[3] = 0;
     d.set_overflow = false;
     const bool every_set = draw_slow(kSlowEmptySets), shared = !draw_slow(kSlowUploads), cached = set_cache_on();
@@ -701,10 +885,16 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
         }
     }
     auto support = [&]() -> VkDescriptorBufferInfo {
+        if (shared && g_last_support.valid && g_last_support.width == vw && g_last_support.height == vh &&
+            g_last_support.tscale == tscale && g_last_support.mask == scaled_tex_mask &&
+            g_last_support.count == frag_tex_count)
+            return g_last_support.info;
         const SupportBuffer* block = shared ? support_block(vw, vh, tscale, scaled_tex_mask, frag_tex_count) : nullptr;
         if (block) {
             Upload u = dedup_upload(reinterpret_cast<const uint8_t*>(block), sizeof sb, sizeof sb, 256);
-            return {u.buffer, u.offset, sizeof sb};
+            VkDescriptorBufferInfo bi{u.buffer, u.offset, sizeof sb};
+            g_last_support = {true, vw, vh, tscale, scaled_tex_mask, frag_tex_count, bi};
+            return bi;
         }
         if (!sb_built) {
             fill_support_buffer(sb, vw, vh, tscale, scaled_tex_mask, frag_tex_count);
@@ -858,8 +1048,10 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
         w.descriptorCount = 1;
         w.descriptorType = VkDescriptorType(b->type);
         if (b->type == DescriptorType::UniformTexelBuffer) {
-            buffer_views.push_back(
-                texel_buffer_view(cb, r.texture, r.texture ? &r.view : nullptr, b->image, false, false, r.tex_obj));
+            bool bv_persist = false;
+            buffer_views.push_back(texel_buffer_view(cb, r.texture, r.texture ? &r.view : nullptr, b->image, false,
+                                                     false, r.tex_obj, &bv_persist));
+            if (!bv_persist) d.ephemeral_sets |= uint8_t(1u << 2);
             w.pTexelBufferView = &buffer_views.back();
         } else {
             VkDescriptorImageInfo ii{};
@@ -906,7 +1098,10 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
             if (b.type == DescriptorType::StorageTexelBuffer) {
                 bool wb = s->stage == ShaderStage::Compute &&
                           (all_write_backs() || (b.binding < 64 && (written_image_bindings(s) >> b.binding & 1)));
-                buffer_views.push_back(texel_buffer_view(cb, texture, texture ? &view : nullptr, b.image, true, wb));
+                bool bv_persist = false;
+                buffer_views.push_back(
+                    texel_buffer_view(cb, texture, texture ? &view : nullptr, b.image, true, wb, nullptr, &bv_persist));
+                if (!bv_persist) d.ephemeral_sets |= uint8_t(1u << 3);
                 w.pTexelBufferView = &buffer_views.back();
             } else {
                 VkDescriptorImageInfo ii{};
@@ -923,11 +1118,85 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
 // A set with no binding in the layout is statically used by no shader, so nothing need be bound there: the runs of
 // sets build_sets allocated are bound, in ascending order (each bind leaves the lower sets, bound with this same
 // layout, undisturbed).
+struct BoundDescState {
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorSet sets[4] = {};
+    uint32_t noff = 0;
+    uint32_t offsets[64] = {};
+};
+BoundDescState g_bound_desc[2];  // 0: graphics, 1: compute
+
 void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayout& layout, bool rebind) {
     Descriptors& d = g_sets;
     if (!rebind) {
-        if (set_cache_on()) resolve_sets(layout);
-        if (!d.writes.empty()) p_vkUpdateDescriptorSets(vk_device(), uint32_t(d.writes.size()), d.writes.data(), 0, nullptr);
+        if (set_cache_on())
+            resolve_sets(layout);
+        else
+            d.new_sets = d.written_sets;
+        if (!d.writes.empty()) {
+            // Fast path: update each newly-allocated full set via Vulkan 1.1 VkDescriptorUpdateTemplate.
+            union DescSlot {
+                VkDescriptorBufferInfo buf;
+                VkDescriptorImageInfo img;
+                VkBufferView bv;
+            };
+            static_assert(sizeof(DescSlot) == 24, "DescSlot stride must match template entry offset");
+            bool any_tmpl = false;
+            for (uint32_t k = 0; k < 4; k++)
+                if ((d.new_sets >> k & 1u) && d.sets[k] && layout.templates[k]) any_tmpl = true;
+            if (any_tmpl && p_vkUpdateDescriptorSetWithTemplate) {
+                DescSlot slots[64];
+                uint8_t done_mask = 0;
+                uint32_t handled_writes = 0;
+                for (uint32_t k = 0; k < 4; k++) {
+                    if (!(d.new_sets >> k & 1u) || !d.sets[k] || !layout.templates[k] || layout.template_count[k] == 0)
+                        continue;
+                    uint32_t filled = 0;
+                    bool ok = true;
+                    for (const VkWriteDescriptorSet& w : d.writes) {
+                        if (w.dstSet != d.sets[k]) continue;
+                        if (w.dstBinding >= 64 || layout.template_slot[k][w.dstBinding] == 0xFF) {
+                            ok = false;
+                            break;
+                        }
+                        uint32_t slot = layout.template_slot[k][w.dstBinding];
+                        if (w.pBufferInfo) slots[slot].buf = *w.pBufferInfo;
+                        else if (w.pImageInfo) slots[slot].img = *w.pImageInfo;
+                        else if (w.pTexelBufferView) slots[slot].bv = *w.pTexelBufferView;
+                        else {
+                            ok = false;
+                            break;
+                        }
+                        filled++;
+                    }
+                    if (ok && filled == layout.template_count[k]) {
+                        p_vkUpdateDescriptorSetWithTemplate(vk_device(), d.sets[k], layout.templates[k], slots);
+                        done_mask |= uint8_t(1u << k);
+                        handled_writes += filled;
+                    }
+                }
+                if (done_mask) {
+                    if (handled_writes == d.writes.size()) {
+                        d.writes.clear();
+                    } else {
+                        size_t kept = 0;
+                        for (size_t i = 0; i < d.writes.size(); i++) {
+                            bool handled = false;
+                            for (uint32_t k = 0; k < 4; k++)
+                                if ((done_mask >> k & 1u) && d.writes[i].dstSet == d.sets[k]) {
+                                    handled = true;
+                                    break;
+                                }
+                            if (!handled) d.writes[kept++] = d.writes[i];
+                        }
+                        d.writes.resize(kept);
+                    }
+                }
+            }
+            if (!d.writes.empty())
+                p_vkUpdateDescriptorSets(vk_device(), uint32_t(d.writes.size()), d.writes.data(), 0, nullptr);
+        }
     }
     // Set 0's dynamic offsets, in binding order (every dynamic binding of the layout; one no stage wrote: 0).
     uint32_t offsets[64];
@@ -940,9 +1209,22 @@ void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayou
         p_vkCmdBindDescriptorSets(cb, point, layout.layout, 0, 4, d.sets, noff, offsets);
         return;
     }
+    BoundDescState& prev = g_bound_desc[point == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0];
+    if (!rebind && !draw_slow(kSlowState) && prev.cb == cb && prev.layout == layout.layout &&
+        std::memcmp(prev.sets, d.sets, sizeof d.sets) == 0 && prev.noff == noff &&
+        (noff == 0 || std::memcmp(prev.offsets, offsets, noff * sizeof(uint32_t)) == 0)) {
+        return;
+    }
+    const bool same_layout = !rebind && !draw_slow(kSlowState) && prev.cb == cb && prev.layout == layout.layout;
     for (uint32_t k = 0; k < 4;) {
         if (!d.sets[k]) {
             k++, g_sets_skipped++;
+            continue;
+        }
+        // Skip re-binding an identical set when the pipeline layout and lower sets are unchanged.
+        if (same_layout && prev.sets[k] == d.sets[k] &&
+            (k != 0 || (prev.noff == noff && (noff == 0 || std::memcmp(prev.offsets, offsets, noff * sizeof(uint32_t)) == 0)))) {
+            k++;
             continue;
         }
         uint32_t n = 1;
@@ -950,6 +1232,11 @@ void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayou
         p_vkCmdBindDescriptorSets(cb, point, layout.layout, k, n, d.sets + k, k == 0 ? noff : 0, offsets);
         k += n;
     }
+    prev.cb = cb;
+    prev.layout = layout.layout;
+    std::memcpy(prev.sets, d.sets, sizeof d.sets);
+    prev.noff = noff;
+    if (noff) std::memcpy(prev.offsets, offsets, noff * sizeof(uint32_t));
 }
 
 // Texture bindings of a program's stages and their handles, into g_textures. kNeedBreak: one needs a transfer or a
@@ -1072,7 +1359,13 @@ uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
 // dedup may share them.
 Upload zero_stream() {
     static const uint8_t zeros[64] = {};
-    if (!draw_slow(kSlowUploads)) return dedup_upload(zeros, sizeof zeros, sizeof zeros, 16);
+    if (!draw_slow(kSlowUploads)) {
+        if (!g_zero_valid) {
+            g_zero_upload = dedup_upload(zeros, sizeof zeros, sizeof zeros, 16);
+            g_zero_valid = true;
+        }
+        return g_zero_upload;
+    }
     Upload z = upload_alloc(64, 16);
     std::memset(z.ptr, 0, 64);
     return z;
@@ -1135,20 +1428,53 @@ uint64_t compute_max_written_bytes(const ShaderInfo* cs) {
 }
 
 void sets_begin_submit() {
-    handles_reset();
     g_set_generation++, g_set_used = 0, g_set_arena.clear();
+    drain_retired_ppools(async_gpu() ? frame_completed() : UINT64_MAX);
     g_support_used = g_constants_used = 0;
+    g_last_support.valid = false;
+    g_zero_valid = false;
+    g_bound_desc[0] = {}, g_bound_desc[1] = {};
     g_submit_buffer_views.clear();
+}
+
+void sets_invalidate_persistent() {
+    retire_persistent_pool();
+}
+
+void handles_invalidate() { handles_reset(); }
+
+void forget_buffer_views(VkBuffer buf, bool immediate) {
+    if (!buf || g_cached_buffer_views.empty()) return;
+    VkDevice d = vk_device();
+    bool erased = false;
+    for (auto it = g_cached_buffer_views.begin(); it != g_cached_buffer_views.end();) {
+        if (it->first.buffer == buf) {
+            if (!erased) {
+                erased = true;
+                sets_invalidate_persistent();
+            }
+            if (it->second) {
+                if (immediate)
+                    p_vkDestroyBufferView(d, it->second, nullptr);
+                else
+                    defer_buffer_view(it->second);
+            }
+            it = g_cached_buffer_views.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void sets_log() {
     if (g_handle_hits + g_handle_misses + g_sets_skipped)
         log("nvn: texture handles: %llu from the submit's cache, %llu looked up; %llu empty descriptor sets skipped",
             (unsigned long long)g_handle_hits, (unsigned long long)g_handle_misses, (unsigned long long)g_sets_skipped);
-    if (g_set_hits + g_set_misses)
-        log("nvn: descriptor sets: %llu reused from the submit's cache, %llu made", (unsigned long long)g_set_hits,
-            (unsigned long long)g_set_misses);
-    g_handle_hits = g_handle_misses = g_sets_skipped = g_set_hits = g_set_misses = 0;
+    if (g_set_hits + g_set_misses + g_pset_hits + g_pset_misses)
+        log("nvn: descriptor sets: %llu persistent + %llu submit reused, %llu persistent + %llu submit made (%u kept)",
+            (unsigned long long)g_pset_hits, (unsigned long long)g_set_hits, (unsigned long long)g_pset_misses,
+            (unsigned long long)g_set_misses, g_pset_used);
+    g_handle_hits = g_handle_misses = g_sets_skipped = g_set_hits = g_set_misses = g_pset_hits = g_pset_misses = 0;
 }
 
 }  // namespace nx::nvn::replay

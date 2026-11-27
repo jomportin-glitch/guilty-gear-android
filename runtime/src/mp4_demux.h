@@ -40,10 +40,13 @@ struct File {
     const nxi::GameImage* img = nullptr;
     const nxi::GameImage::Entry* entry = nullptr;
     int aoc_index = -1;
+    std::vector<uint8_t> mem;
     std::vector<Track> tracks;
     ~File();
     bool open(const std::string& host_path, std::string& error);
     bool open(const nxi::GameImage* image, const nxi::GameImage::Entry* e, std::string& error, int aoc = -1);
+    bool open(const void* data, size_t size, std::string& error);
+    bool open(std::vector<uint8_t>&& data, std::string& error);
     bool read_at(uint64_t offset, void* dst, size_t size);
     bool parse_moov(std::string& error);
     // A sample's bytes as the decoder takes them: AVC length prefixes become Annex-B start codes.

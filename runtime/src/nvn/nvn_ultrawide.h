@@ -25,8 +25,9 @@ void uw_span(int32_t& x, int32_t& w, uint32_t extent_w);
 
 // Uniform render-target resolution downscaling (NX_RENDER_RES=540p/480p/360p or NX_RENDER_SCALE=<0.5..1.0>) for
 // games like UE4 that ignore svc_am display resolution queries and allocate fixed 1280x720 targets in handheld mode.
-float res_scale_factor();  // < 1.0 when active, 1.0 when off
-inline bool res_scale_on() { return res_scale_factor() < 0.999f; }
+float res_scale_factor();      // < 1.0 when active, 1.0 when off
+float capture_scale_factor();  // NX_CAPTURE_SCALE: downscale oversized offscreen capture targets only (keeps 720p main)
+inline bool res_scale_on() { return res_scale_factor() < 0.999f || capture_scale_factor() < 0.999f; }
 bool res_scale_texture(Texture& t);
 bool res_scale_crop(int32_t crop[4]);
 extern float g_res_scale_target;  // active draw's target scale (1.0 when unscaled)

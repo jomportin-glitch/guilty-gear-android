@@ -23,6 +23,7 @@ std::condition_variable g_cv, g_done_cv;
 std::deque<std::pair<uint64_t, std::function<void()>>> g_jobs;
 uint64_t g_enqueued = 0, g_done = 0;
 bool g_started = false;
+std::atomic<uint64_t> g_idle_ns{0};
 
 bool enabled() {
     static const bool on = [] {
@@ -41,7 +42,11 @@ void run() {
         std::pair<uint64_t, std::function<void()>> job;
         {
             std::unique_lock lk(g_lock);
-            g_cv.wait(lk, [] { return !g_jobs.empty(); });
+            if (g_jobs.empty()) {
+                uint64_t tw0 = plat::monotonic_ns();
+                g_cv.wait(lk, [] { return !g_jobs.empty(); });
+                g_idle_ns.fetch_add(plat::monotonic_ns() - tw0, std::memory_order_relaxed);
+            }
             job = std::move(g_jobs.front());
             g_jobs.pop_front();
         }
@@ -87,5 +92,6 @@ uint64_t worker_last() {
 }
 
 void worker_finish() { worker_wait(worker_last()); }
+uint64_t worker_take_idle_ns() { return g_idle_ns.exchange(0, std::memory_order_relaxed); }
 
 }  // namespace nx::nvn

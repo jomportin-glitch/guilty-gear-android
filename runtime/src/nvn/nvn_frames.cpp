@@ -486,6 +486,7 @@ void frame_abort_empty() {
     if (s.ok) p_vkEndCommandBuffer(s.cbs[0]);
     s.ok = false;
     g_head = g_begin;
+    g_next = uint32_t(&s - g_slots);  // reuse this idle slot instead of advancing into an in-flight slot
     g_current = nullptr;
 }
 
@@ -556,6 +557,7 @@ void frame_wait_all() {
 
 uint64_t frame_upload_used() { return g_head - g_begin; }
 uint64_t frame_ring_size() { return async_gpu() ? g_ring_size : 0; }
+VkBuffer frame_ring_buffer() { return async_gpu() ? g_ring : VK_NULL_HANDLE; }
 
 void frame_log(uint64_t frames) {
     gpu_busy_log(frames);
@@ -652,7 +654,8 @@ VkDescriptorSet frame_descriptor_set(VkDescriptorSetLayout layout) {
     Slot& s = *g_current;
     if (!s.descriptors) s.descriptors = make_descriptor_pool();
     s.descriptors_used = true;
-    {
+    static const bool track_desc = std::getenv("NX_REPLAY_PROFILE") && std::getenv("NX_REPLAY_PROFILE")[0] == '1';
+    if (track_desc) {
         uint32_t c[16] = {};
         descriptor_layout_counts(layout, c);
         s.sets_used++;
@@ -698,29 +701,62 @@ void free_retired_images(uint64_t completed) {
                 ++it;
             }
         if (g_reuse_clock % 3600 == 0 && g_reused) log("nvn/vk: %llu images reused", (unsigned long long)g_reused);
-        auto done = std::stable_partition(g_grave.begin(), g_grave.end(),
-                                          [&](const auto& e) { return e.first > completed; });
-        for (auto it = done; it != g_grave.end(); ++it) dead.push_back(std::move(it->second));
-        g_grave.erase(done, g_grave.end());
+        size_t kept = 0;
+        for (size_t i = 0; i < g_grave.size(); i++) {
+            if (g_grave[i].first > completed) {
+                if (kept != i) g_grave[kept] = std::move(g_grave[i]);
+                kept++;
+            } else {
+                dead.push_back(std::move(g_grave[i].second));
+            }
+        }
+        g_grave.resize(kept);
     }
     std::vector<std::pair<VkBuffer, VkDeviceMemory>> staging;
     std::vector<VkBufferView> views;
     {
         std::lock_guard lk(g_grave_lock);
-        auto done = std::stable_partition(g_staging.begin(), g_staging.end(),
-                                          [&](const auto& e) { return std::get<0>(e) > completed; });
-        for (auto it = done; it != g_staging.end(); ++it) staging.push_back({std::get<1>(*it), std::get<2>(*it)});
-        g_staging.erase(done, g_staging.end());
-        auto vdone = std::stable_partition(g_buffer_views.begin(), g_buffer_views.end(),
-                                           [&](const auto& e) { return e.first > completed; });
-        for (auto it = vdone; it != g_buffer_views.end(); ++it) views.push_back(it->second);
-        g_buffer_views.erase(vdone, g_buffer_views.end());
+        size_t skept = 0;
+        for (size_t i = 0; i < g_staging.size(); i++) {
+            if (std::get<0>(g_staging[i]) > completed) {
+                if (skept != i) g_staging[skept] = g_staging[i];
+                skept++;
+            } else {
+                staging.push_back({std::get<1>(g_staging[i]), std::get<2>(g_staging[i])});
+            }
+        }
+        g_staging.resize(skept);
+        size_t vkept = 0;
+        for (size_t i = 0; i < g_buffer_views.size(); i++) {
+            if (g_buffer_views[i].first > completed) {
+                if (vkept != i) g_buffer_views[vkept] = g_buffer_views[i];
+                vkept++;
+            } else {
+                views.push_back(g_buffer_views[i].second);
+            }
+        }
+        g_buffer_views.resize(vkept);
     }
-    for (VkBufferView v : views) p_vkDestroyBufferView(vk_device(), v, nullptr);
-    for (auto& [b, m] : staging) p_vkDestroyBuffer(vk_device(), b, nullptr), p_vkFreeMemory(vk_device(), m, nullptr);
+    if ((!views.empty() || !staging.empty()) && janitor_on()) {
+        auto views_ptr = std::make_shared<std::vector<VkBufferView>>(std::move(views));
+        auto staging_ptr = std::make_shared<std::vector<std::pair<VkBuffer, VkDeviceMemory>>>(std::move(staging));
+        janitor_run([views_ptr, staging_ptr] {
+            VkDevice d = vk_device();
+            for (VkBufferView v : *views_ptr) p_vkDestroyBufferView(d, v, nullptr);
+            for (auto& [b, m] : *staging_ptr) p_vkDestroyBuffer(d, b, nullptr), p_vkFreeMemory(d, m, nullptr);
+        });
+    } else {
+        for (VkBufferView v : views) p_vkDestroyBufferView(vk_device(), v, nullptr);
+        for (auto& [b, m] : staging) p_vkDestroyBuffer(vk_device(), b, nullptr), p_vkFreeMemory(vk_device(), m, nullptr);
+    }
+    bool any_dead = false;
     for (auto& img : dead) {
         if (!img || !img->image) continue;
         if (img.use_count() > 1) continue;  // another live texture shares it (image_of): freed with the last one
+        if (!any_dead) {
+            any_dead = true;
+            replay::sets_invalidate_persistent();
+        }
         forget_image_views(*img);
         if (img->view) p_vkDestroyImageView(vk_device(), img->view, nullptr);
         p_vkDestroyImage(vk_device(), img->image, nullptr);

@@ -38,8 +38,10 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
         case Cmd::BindProgram: {
             s.program = c.a[0];
             const uint32_t bits = c.mask ? c.mask : (1u << kStages) - 1;  // NVN_SHADER_STAGE_*_BIT, 1 << stage
+            bool changed = false;
             for (int k = 0; k < kStages; k++)
-                if (bits & (1u << k)) s.stage_programs[k] = c.a[0];
+                if ((bits & (1u << k)) && s.stage_programs[k] != c.a[0]) s.stage_programs[k] = c.a[0], changed = true;
+            if (changed) g_pipe_state_gen++;
             break;
         }
         case Cmd::BindUniformBuffer:
@@ -102,33 +104,52 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
         case Cmd::SetTexturePool: s.texture_pool = c.a[0]; break;
         case Cmd::SetSamplerPool: s.sampler_pool = c.a[0]; break;
         case Cmd::BindVertexAttribs:
-            if (auto* p = blob(c.n * sizeof(VertexAttrib)))
-                s.attribs.assign(reinterpret_cast<const VertexAttrib*>(p), reinterpret_cast<const VertexAttrib*>(p) + c.n);
+            if (auto* p = blob(c.n * sizeof(VertexAttrib))) {
+                const size_t bytes = size_t(c.n) * sizeof(VertexAttrib);
+                if (s.attribs.size() != c.n || (bytes && std::memcmp(s.attribs.data(), p, bytes) != 0)) {
+                    s.attribs.assign(reinterpret_cast<const VertexAttrib*>(p), reinterpret_cast<const VertexAttrib*>(p) + c.n);
+                    g_pipe_state_gen++;
+                }
+            }
             break;
         case Cmd::BindVertexStreams:
-            if (auto* p = blob(c.n * sizeof(VertexStream)))
-                s.streams.assign(reinterpret_cast<const VertexStream*>(p), reinterpret_cast<const VertexStream*>(p) + c.n);
+            if (auto* p = blob(c.n * sizeof(VertexStream))) {
+                const size_t bytes = size_t(c.n) * sizeof(VertexStream);
+                if (s.streams.size() != c.n || (bytes && std::memcmp(s.streams.data(), p, bytes) != 0)) {
+                    s.streams.assign(reinterpret_cast<const VertexStream*>(p), reinterpret_cast<const VertexStream*>(p) + c.n);
+                    g_pipe_state_gen++;
+                }
+            }
             break;
         case Cmd::BindBlendState:
             if (auto* p = blob(sizeof(BlendTarget))) {
                 BlendTarget b;
                 std::memcpy(&b, p, sizeof b);
-                if (b.target < 8) s.blend[b.target] = b;
+                if (b.target < 8 && std::memcmp(&s.blend[b.target], &b, sizeof b) != 0) {
+                    s.blend[b.target] = b;
+                    g_pipe_state_gen++;
+                }
             }
             break;
         case Cmd::BindColorState:
-            if (auto* p = blob(sizeof(ColorStateInfo))) std::memcpy(&s.color, p, sizeof s.color);
+            if (auto* p = blob(sizeof(ColorStateInfo)))
+                if (std::memcmp(&s.color, p, sizeof s.color) != 0) std::memcpy(&s.color, p, sizeof s.color), g_pipe_state_gen++;
             break;
         case Cmd::BindChannelMaskState:
-            if (auto* p = blob(sizeof(ChannelMaskInfo))) std::memcpy(&s.mask, p, sizeof s.mask);
+            if (auto* p = blob(sizeof(ChannelMaskInfo)))
+                if (std::memcmp(&s.mask, p, sizeof s.mask) != 0) std::memcpy(&s.mask, p, sizeof s.mask), g_pipe_state_gen++;
             break;
         case Cmd::BindDepthStencilState:
-            if (auto* p = blob(sizeof(DepthStencilInfo))) std::memcpy(&s.depth, p, sizeof s.depth);
+            if (auto* p = blob(sizeof(DepthStencilInfo)))
+                if (std::memcmp(&s.depth, p, sizeof s.depth) != 0) std::memcpy(&s.depth, p, sizeof s.depth), g_pipe_state_gen++;
             break;
         case Cmd::BindPolygonState:
-            if (auto* p = blob(sizeof(PolygonInfo))) std::memcpy(&s.polygon, p, sizeof s.polygon);
+            if (auto* p = blob(sizeof(PolygonInfo)))
+                if (std::memcmp(&s.polygon, p, sizeof s.polygon) != 0) std::memcpy(&s.polygon, p, sizeof s.polygon), g_pipe_state_gen++;
             break;
-        case Cmd::BindMultisampleState: s.alpha_to_coverage = c.n != 0; break;
+        case Cmd::BindMultisampleState:
+            if (s.alpha_to_coverage != (c.n != 0)) s.alpha_to_coverage = c.n != 0, g_pipe_state_gen++;
+            break;
         case Cmd::SetBlendColor: std::memcpy(s.blend_color, c.f, sizeof s.blend_color); break;
         case Cmd::UpdateUniformBuffer: {  // (buffer address, size, offset, data): written in order, like the GPU
             uint64_t off = c.a[2];

@@ -31,11 +31,11 @@ using namespace nx::vk;
 
 namespace {
 
-constexpr uint64_t kBlock = 16ull << 20;  // bytes per memory block
+constexpr uint64_t kBlock = 32ull << 20;  // bytes per memory block (keeps cached UBOs/VBs in one VkBuffer for set reuse)
 constexpr uint64_t kAlign = 256;          // every copy: the largest buffer offset alignment Vulkan allows
 constexpr uint64_t kMaxCopy = 4ull << 20; // larger ranges stay in the ring (one copy per submit)
 constexpr uint64_t kStaleSubmits = 1200;  // a copy no submit bound for this long is freed (~200+ frames)
-constexpr uint32_t kStableSeen = 2;       // the same bytes this many times in a row before they get a copy here
+constexpr uint32_t kStableSeen = 4;       // the same bytes this many times in a row before they get a copy here
 constexpr uint64_t kSeenGap = 24;         // "in a row": handles multi-submit frameskip gaps cleanly
 constexpr uint32_t kClasses = 15;         // copy sizes 256 B << class, up to 4 MB
 
@@ -57,7 +57,7 @@ std::vector<Slot> g_free[kClasses];  // free slots per size class
 
 // Bytes not cached yet: how many submits in a row they were the same (address -> size, hash, count).
 struct Seen {
-    uint64_t size = 0, hash = 0;
+    uint64_t size = 0, hash = 0, sample_hash = 0;
     uint32_t count = 0;
     uint32_t misses = 0;      // consecutive hash changes at this address/size
     uint64_t submit = 0;      // g_submits when last seen
@@ -66,15 +66,38 @@ struct Seen {
 std::unordered_map<const uint8_t*, Seen> g_seen;
 
 struct Entry {
-    uint64_t size = 0, padded = 0, hash = 0, sample_hash = 0;
+    uint64_t size = 0, padded = 0, hash = 0, sample_hash = 0, quick_hash = 0;
     uint32_t block = 0;
     uint64_t offset = 0;
     uint32_t size_class = 0;  // the allocation: one slot of that class
     uint64_t serial = 0;      // the last submit that bound it (frees wait for it to retire)
     uint64_t seen = 0;        // g_submits then (copies unbound for kStaleSubmits are freed)
-    uint32_t stable_hits = 0; // consecutive unmodified hits (enables fast head+mid+tail sample verify)
+    uint32_t stable_hits = 0; // consecutive unmodified hits (enables fast sample verify)
 };
 std::unordered_map<const uint8_t*, Entry> g_entries;
+// Direct-mapped front caches to skip unordered_map pointer-chasing on hot hits & dynamic cooldowns.
+struct EntryFast {
+    const uint8_t* p = nullptr;
+    Entry* e = nullptr;
+};
+constexpr uint32_t kEntryFast = 16384;
+EntryFast g_entry_fast[kEntryFast];
+inline EntryFast& entry_fast_of(const uint8_t* p) {
+    return g_entry_fast[(uintptr_t(p) >> 4 ^ uintptr_t(p) >> 17) & (kEntryFast - 1)];
+}
+inline void entry_fast_drop(const uint8_t* p) {
+    EntryFast& f = entry_fast_of(p);
+    if (f.p == p) f.p = nullptr, f.e = nullptr;
+}
+struct SkipFast {
+    const uint8_t* p = nullptr;
+    uint64_t size = 0, skip_until = 0;
+};
+constexpr uint32_t kSkipFast = 4096;
+SkipFast g_skip_fast[kSkipFast];
+inline SkipFast& skip_fast_of(const uint8_t* p) {
+    return g_skip_fast[(uintptr_t(p) >> 4 ^ uintptr_t(p) >> 16) & (kSkipFast - 1)];
+}
 
 struct Retired {
     uint64_t serial;
@@ -150,6 +173,7 @@ void retire(const Entry& e) {
 void evict_stale() {
     for (auto it = g_entries.begin(); it != g_entries.end();)
         if (it->second.seen + kStaleSubmits < g_submits) {
+            entry_fast_drop(it->first);
             retire(it->second);
             g_stats_cache.evicted++;
             it = g_entries.erase(it);
@@ -207,6 +231,7 @@ void reclaim_fragmented_block() {
     g_blocks[victim].draining = true;
     for (auto it = g_entries.begin(); it != g_entries.end();) {
         if (it->second.block == victim) {
+            entry_fast_drop(it->first);
             retire(it->second);
             g_stats_cache.evicted++;
             it = g_entries.erase(it);
@@ -283,44 +308,71 @@ bool cache_is_unstable(const uint8_t* p) {
 
 bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, Upload& out) {
     if (!on() || !p || !size || padded > kMaxCopy || align > kAlign) return false;
-    auto it = g_entries.find(p);
-    if (it == g_entries.end()) {
-        if (auto sit = g_seen.find(p);
-            sit != g_seen.end() && sit->second.size == size && g_submits < sit->second.skip_until) {
+    EntryFast& ef = entry_fast_of(p);
+    Entry* ep = (ef.p == p) ? ef.e : nullptr;
+    if (!ep) {
+        SkipFast& sf = skip_fast_of(p);
+        if (sf.p == p && sf.size == size && g_submits < sf.skip_until) {
+            g_stats_cache.unstable++;
+            return false;
+        }
+        auto it = g_entries.find(p);
+        if (it != g_entries.end()) {
+            ep = &it->second;
+            ef = {p, ep};
+        } else if (auto sit = g_seen.find(p);
+                   sit != g_seen.end() && sit->second.size == size && g_submits < sit->second.skip_until) {
             sit->second.submit = g_submits;
+            sf = {p, size, sit->second.skip_until};
             g_stats_cache.unstable++;
             return false;
         }
     }
+    static const bool time_hash = std::getenv("NX_REPLAY_PROFILE") && std::getenv("NX_REPLAY_PROFILE")[0] == '1';
     auto hash_range = [&](uint64_t bytes) -> uint64_t {
-        const uint64_t t0 = plat::monotonic_ns();
+        const uint64_t t0 = time_hash ? plat::monotonic_ns() : 0;
         uint64_t h = hash_memory(p, bytes);  // whole 8-byte words: the last bytes % 8 go in here
         for (uint64_t k = bytes & ~7ull; k < bytes; k++) h = (h ^ p[k]) * 0x100000001B3ull;
-        g_stats_cache.hash_ns += plat::monotonic_ns() - t0;
+        if (time_hash) g_stats_cache.hash_ns += plat::monotonic_ns() - t0;
         return h;
     };
     // Fast 256-byte head + quarter + mid + tail probe for stable buffers.
     auto hash_sample = [&](uint64_t bytes) -> uint64_t {
         if (bytes < 512) return 0;
-        const uint64_t t0 = plat::monotonic_ns();
+        const uint64_t t0 = time_hash ? plat::monotonic_ns() : 0;
         uint64_t h = hash_memory(p, 64);
         h ^= hash_memory(p + (bytes >> 2), 64) * 0x9E3779B97F4A7C15ull;
         h ^= hash_memory(p + (bytes >> 1), 64) * 0xBF58476D1CE4E5B9ull;
         h ^= hash_memory(p + bytes - 64, 64) * 0x94D049BB133111EBull;
-        g_stats_cache.hash_ns += plat::monotonic_ns() - t0;
+        if (time_hash) g_stats_cache.hash_ns += plat::monotonic_ns() - t0;
+        return h;
+    };
+    // Ultra-fast 64-byte head + tail probe for long-lived static vertex/index/texel buffers.
+    auto hash_quick = [&](uint64_t bytes) -> uint64_t {
+        if (bytes < 64) return 0;
+        uint64_t h = hash_memory(p, 32);
+        h ^= hash_memory(p + bytes - 32, 32) * 0x9E3779B97F4A7C15ull;
         return h;
     };
     const uint64_t serial = frame_recording_serial();
-    if (it != g_entries.end()) {
-        Entry& e = it->second;
+    if (ep) {
+        Entry& e = *ep;
         const bool prefix_ok = (g_upload_kind == kUploadVertex && e.size > size && e.padded >= padded);
         if ((e.size == size && e.padded == padded) || prefix_ok) {
             bool matched = false;
-            const bool is_geom = (g_upload_kind == kUploadVertex || g_upload_kind == kUploadIndex);
-            const uint32_t min_hits = is_geom ? 4u : 8u;
-            const uint64_t min_sz = is_geom ? 512ull : 1024ull;
-            const uint32_t full_mask = is_geom ? 63u : 15u;
-            if (e.stable_hits >= min_hits && e.size >= min_sz && (e.stable_hits & full_mask) != 0) {
+            // Index buffers (kUploadIndex) are static triangle topology: safe for fast head/tail probing.
+            // Giant long-lived static vertex buffers (> 128 KB, unchanged >= 32 consecutive submits) are static .uasset
+            // stage meshes: 4-point sample probe with periodic full-hash saves ~3 ms/frame. Smaller vertex buffers and
+            // all uniform/storage/bone blocks (kUploadBlock) always full-hash.
+            if (g_upload_kind == kUploadIndex) {
+                const uint32_t full_mask = 511u;
+                if (e.stable_hits >= 16u && e.size >= 64ull && (e.stable_hits & full_mask) != 0) {
+                    if (hash_quick(e.size) == e.quick_hash) matched = true;
+                } else if (e.stable_hits >= 4u && e.size >= 512ull && (e.stable_hits & full_mask) != 0) {
+                    if (hash_sample(e.size) == e.sample_hash) matched = true;
+                }
+            } else if (g_upload_kind == kUploadVertex && e.size > (128ull << 10) && e.stable_hits >= 32u &&
+                       (e.stable_hits & 31u) != 0) {
                 if (hash_sample(e.size) == e.sample_hash) matched = true;
             }
             if (!matched) {
@@ -343,8 +395,30 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
                 return true;
             }
         }
+        entry_fast_drop(p);
         retire(e);  // read by the submits up to e.serial: freed after them
-        g_entries.erase(it);
+        g_entries.erase(p);
+    }
+    // Fast 64-byte pre-probe on uncached buffers (>= 256 B): if the sample already changed, skip full hash.
+    uint64_t sh = 0;
+    if (auto sit = g_seen.find(p); sit != g_seen.end() && sit->second.size == size && size >= 256) {
+        sh = size >= 1024 ? hash_sample(size) : hash_quick(size);
+        if (sit->second.sample_hash != 0 && sh != sit->second.sample_hash &&
+            (sit->second.skip_until != 0 || sit->second.submit + kSeenGap >= g_submits)) {
+            Seen& seen = sit->second;
+            seen.count = 1;
+            seen.misses++;
+            seen.sample_hash = sh;
+            seen.hash = 0;
+            seen.submit = g_submits;
+            if (seen.misses >= 2) {
+                uint32_t shift = std::min(seen.misses - 2, 7u);
+                seen.skip_until = g_submits + (8ull << shift);
+                skip_fast_of(p) = {p, size, seen.skip_until};
+            }
+            g_stats_cache.unstable++;
+            return false;
+        }
     }
     const uint64_t h = hash_range(size);
     // Not cached: a copy here only once the bytes stayed the same for kStableSeen submits in a row.
@@ -353,22 +427,33 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
         seen.count++;
         seen.misses = 0;
     } else if (seen.size == size && seen.skip_until != 0) {
-        // First probe after cooldown: record fresh baseline so the next submit can confirm stability.
-        seen.count = 1;
-        seen.skip_until = 0;
+        if (seen.hash == h && seen.hash != 0) {
+            // Stopped changing during cooldown: record fresh baseline so next submit can confirm stability.
+            seen.count = 1;
+            seen.misses = 0;
+            seen.skip_until = 0;
+        } else {
+            // Still changing after cooldown: continue exponential backoff instead of resetting to 0.
+            seen.count = 1;
+            seen.misses++;
+            uint32_t shift = seen.misses >= 2 ? std::min(seen.misses - 2, 7u) : 0u;
+            seen.skip_until = g_submits + (8ull << shift);
+        }
     } else if (seen.size == size && seen.submit + kSeenGap >= g_submits) {
         seen.count = 1;
         seen.misses++;
         if (seen.misses >= 2) {
             uint32_t shift = std::min(seen.misses - 2, 7u);
-            seen.skip_until = g_submits + (4ull << shift);  // 4, 8, 16, 32, 64, 128, 256, 512 submits
+            seen.skip_until = g_submits + (8ull << shift);  // 8, 16, 32, 64, 128, 256, 512, 1024 submits
         }
     } else {
         seen.count = 1;
         seen.misses = 0;
         seen.skip_until = 0;
     }
-    seen.size = size, seen.hash = h, seen.submit = g_submits;
+    seen.size = size, seen.hash = h, seen.sample_hash = size >= 256 ? (sh ? sh : (size >= 1024 ? hash_sample(size) : hash_quick(size))) : 0;
+    seen.submit = g_submits;
+    if (seen.skip_until > g_submits) skip_fast_of(p) = {p, size, seen.skip_until};
     if (seen.count < kStableSeen) {
         g_stats_cache.unstable++;
         return false;  // the ring
@@ -389,7 +474,10 @@ got_slot:
     uint8_t* dst = g_blocks[slot.block].ptr + slot.offset;
     std::memcpy(dst, p, size);
     if (padded > size) std::memset(dst + size, 0, padded - size);
-    g_entries[p] = {size, padded, h, hash_sample(size), slot.block, slot.offset, c, serial, g_submits, 0};
+    g_entries[p] = {size, padded, h, hash_sample(size), hash_quick(size), slot.block, slot.offset, c, serial,
+                    g_submits, 0};
+    entry_fast_of(p) = {p, &g_entries[p]};
+    if (SkipFast& sf = skip_fast_of(p); sf.p == p) sf.p = nullptr;
     g_stats_cache.misses++, g_stats_cache.miss_bytes += padded;
     out = {g_blocks[slot.block].buffer, slot.offset, dst};
     return true;

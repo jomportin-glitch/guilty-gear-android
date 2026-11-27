@@ -46,6 +46,7 @@ struct Region {
     uint64_t last_submit = 0;                      // submit counter for stale eviction
     uint64_t last_write_submit = 0;                // last submit where a compute dispatch wrote this region
     uint64_t cpu_synced_submit = 0;                // last submit where CPU guest writes were diffed onto GPU buffer
+    uint32_t clean_submits = 0;                    // consecutive submits with zero CPU writes (enables fast spot probe)
     std::shared_ptr<std::vector<uint8_t>> before;  // cached CPU mirror of guest bytes (also pre-write snapshot)
 };
 using Regions = std::map<const uint8_t*, Region>;
@@ -61,8 +62,10 @@ RegSpan g_reg_fast[kRegFastMax];
 uint32_t g_reg_fast_n = 0;  // UINT32_MAX when g_regions.size() > kRegFastMax
 const uint8_t* g_reg_min = nullptr;
 const uint8_t* g_reg_max = nullptr;
+std::vector<VkBuffer> g_written_bufs;
 
 void sync_reg_fast() {
+    g_written_bufs.clear();
     if (g_regions.empty()) {
         g_reg_fast_n = 0;
         g_reg_min = g_reg_max = nullptr;
@@ -76,12 +79,14 @@ void sync_reg_fast() {
             const uint8_t* hi = it->first + it->second.size;
             if (hi > mx) mx = hi;
             g_reg_fast[k++] = {it->first, hi, it};
+            if (it->second.mem && it->second.up.buffer) g_written_bufs.push_back(it->second.up.buffer);
         }
         g_reg_fast_n = k;
     } else {
         for (It it = g_regions.begin(); it != g_regions.end(); ++it) {
             const uint8_t* hi = it->first + it->second.size;
             if (hi > mx) mx = hi;
+            if (it->second.mem && it->second.up.buffer) g_written_bufs.push_back(it->second.up.buffer);
         }
         g_reg_fast_n = UINT32_MAX;
     }
@@ -91,7 +96,29 @@ void sync_reg_fast() {
 bool g_read = false;  // a copy was bound for reading since the last write_after_read
 uint64_t g_binds = 0;  // written_bind calls, ever (nvn_frames.cpp: did a dispatch write storage after the split)
 uint64_t g_shared = 0, g_merged = 0, g_composed = 0, g_indirect = 0;  // for written_log
+uint64_t g_brk_sync = 0, g_brk_cpu = 0, g_brk_clear = 0, g_brk_comp = 0;
 uint64_t g_written_submits = 0;
+
+// Per-submit cache of composed reads (overlapping entries evicted when compute/CPU/clear writes a region) plus
+// high-water size tracking per base pointer so multi-section meshes compose once per submit instead of per section.
+struct ComposedEntry {
+    const uint8_t* p = nullptr;
+    uint64_t size = 0, padded = 0;
+    Upload up;
+};
+std::vector<ComposedEntry> g_composed_cache;
+std::unordered_map<const uint8_t*, uint64_t> g_comp_multi;
+
+void evict_composed_overlapping(const uint8_t* p, uint64_t size) {
+    if (g_composed_cache.empty() || !p || !size) return;
+    const uint8_t* pend = p + size;
+    size_t kept = 0;
+    for (const ComposedEntry& ce : g_composed_cache) {
+        if (ce.p < pend && ce.p + ce.size > p) continue;
+        g_composed_cache[kept++] = ce;
+    }
+    g_composed_cache.resize(kept);
+}
 
 struct RetiredWritten {
     uint64_t serial = 0;
@@ -116,13 +143,18 @@ void sync_range_index() {
 
 void retire_region_mem(const Region& r) {
     if (!r.mem) return;
+    sets_invalidate_persistent();
     g_retired_written.push_back({r.serial, r.up.buffer, r.mem});
 }
 
 void destroy_region_mem_now(const Region& r) {
     if (!r.mem) return;
+    sets_invalidate_persistent();
     VkDevice d = vk_device();
-    p_vkDestroyBuffer(d, r.up.buffer, nullptr);
+    if (r.up.buffer) {
+        forget_buffer_views(r.up.buffer, true);
+        p_vkDestroyBuffer(d, r.up.buffer, nullptr);
+    }
     p_vkFreeMemory(d, r.mem, nullptr);
 }
 
@@ -132,7 +164,10 @@ void drain_retired_written(uint64_t done) {
     size_t kept = 0;
     for (const RetiredWritten& r : g_retired_written) {
         if (r.serial <= done) {
-            if (r.buf) p_vkDestroyBuffer(d, r.buf, nullptr);
+            if (r.buf) {
+                forget_buffer_views(r.buf, true);
+                p_vkDestroyBuffer(d, r.buf, nullptr);
+            }
             if (r.mem) p_vkFreeMemory(d, r.mem, nullptr);
         } else {
             g_retired_written[kept++] = r;
@@ -204,12 +239,15 @@ void copy_regions(VkCommandBuffer cb, const std::vector<It>& regions, const uint
                            0, nullptr);
 }
 
-// A dispatch about to write a copy that earlier commands of the submit read (draws binding it as vertices, uniforms,
-// storage): they finish first. Earlier writes are already ordered by dispatch()'s barrier.
+// A dispatch about to write a copy that earlier commands (of this or a previous submit for persistent regions) read
+// (draws binding it as vertices, uniforms, storage): they finish first. Earlier writes are already ordered by dispatch()'s barrier.
 void write_after_read(VkCommandBuffer cb) {
     if (!g_read) return;
     g_read = false;
-    p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0,
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
                            nullptr, 0, nullptr);
 }
 
@@ -272,6 +310,134 @@ std::shared_ptr<std::vector<uint8_t>> alloc_before_copy(const uint8_t* src, uint
     });
 }
 
+void sync_cpu_writes_to_gpu(VkCommandBuffer cb, It it);
+
+}  // namespace
+
+bool written_separate() {
+    static const bool on = std::getenv("NX_COMPUTE_SEPARATE") != nullptr;
+    return on;
+}
+
+bool written_gpu_resident() {
+    static const bool on = [] {
+        if (written_separate()) return false;
+        const char* e = std::getenv("NX_GPU_COMPUTE_BUFFERS");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
+namespace {
+
+struct SyncSlice {
+    uint32_t item_idx = 0;
+    const uint8_t* guest = nullptr;
+    const uint8_t* mirror = nullptr;
+    uint64_t lo = 0, hi = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> spans;
+};
+
+inline bool block64_equal(const uint8_t* a, const uint8_t* b) {
+    uint64_t x[8], y[8];
+    std::memcpy(x, a, 64);
+    std::memcpy(y, b, 64);
+    return ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]) |
+            (x[4] ^ y[4]) | (x[5] ^ y[5]) | (x[6] ^ y[6]) | (x[7] ^ y[7])) == 0;
+}
+
+void scan_sync_slice(SyncSlice& s) {
+    const uint64_t len = s.hi - s.lo;
+    if (!len || std::memcmp(s.guest + s.lo, s.mirror + s.lo, len) == 0) return;
+    uint64_t k = s.lo;
+    while (k < s.hi) {
+        uint64_t step = std::min<uint64_t>(64, s.hi - k);
+        bool eq = step == 64 ? block64_equal(s.guest + k, s.mirror + k)
+                             : (std::memcmp(s.guest + k, s.mirror + k, step) == 0);
+        if (eq) {
+            k += step;
+            continue;
+        }
+        uint64_t start = k;
+        k += step;
+        while (k < s.hi) {
+            uint64_t s2 = std::min<uint64_t>(64, s.hi - k);
+            bool eq2 = s2 == 64 ? block64_equal(s.guest + k, s.mirror + k)
+                                : (std::memcmp(s.guest + k, s.mirror + k, s2) == 0);
+            if (eq2) break;
+            k += s2;
+        }
+        if (!s.spans.empty() && start - s.spans.back().second <= 256)
+            s.spans.back().second = k;
+        else
+            s.spans.emplace_back(start, k);
+    }
+}
+
+struct SyncPool {
+    static constexpr int kWorkers = 3;  // 4 threads total (3 workers + replay thread)
+    std::mutex work_mu;
+    std::condition_variable work_cv;
+    std::mutex done_mu;
+    std::condition_variable done_cv;
+    uint64_t gen = 0;
+    std::atomic<uint32_t> next{0};
+    std::atomic<int> remaining{0};
+    SyncSlice* slices = nullptr;
+    uint32_t count = 0;
+
+    SyncPool() {
+        for (int i = 0; i < kWorkers; i++) {
+            std::thread([this] {
+                uint64_t my_gen = 0;
+                for (;;) {
+                    {
+                        std::unique_lock lk(work_mu);
+                        work_cv.wait(lk, [&] { return gen != my_gen; });
+                        my_gen = gen;
+                    }
+                    for (;;) {
+                        uint32_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= count) break;
+                        scan_sync_slice(slices[idx]);
+                    }
+                    if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        std::lock_guard dlk(done_mu);
+                        done_cv.notify_one();
+                    }
+                }
+            }).detach();
+        }
+    }
+
+    void run(std::vector<SyncSlice>& s) {
+        if (s.empty()) return;
+        {
+            std::lock_guard lk(work_mu);
+            slices = s.data();
+            count = uint32_t(s.size());
+            next.store(0, std::memory_order_relaxed);
+            remaining.store(kWorkers, std::memory_order_release);
+            gen++;
+        }
+        work_cv.notify_all();
+        for (;;) {
+            uint32_t idx = next.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= count) break;
+            scan_sync_slice(slices[idx]);
+        }
+        if (remaining.load(std::memory_order_acquire) != 0) {
+            std::unique_lock dlk(done_mu);
+            done_cv.wait(dlk, [&] { return remaining.load(std::memory_order_acquire) == 0; });
+        }
+    }
+};
+
+SyncPool& sync_pool() {
+    static SyncPool* p = new SyncPool();
+    return *p;
+}
+
 void sync_cpu_writes_to_gpu(VkCommandBuffer cb, It it) {
     Region& r = it->second;
     if (!r.mem || !r.before || r.cpu_synced_submit == g_written_submits) return;
@@ -279,29 +445,36 @@ void sync_cpu_writes_to_gpu(VkCommandBuffer cb, It it) {
     const uint8_t* guest = it->first;
     uint8_t* mirror = r.before->data();
     const uint64_t n = r.size;
-    if (std::memcmp(guest, mirror, n) == 0) return;  // pure GPU buffer: zero CPU writes since last submit
     std::vector<std::pair<uint64_t, uint64_t>> spans;
-    uint64_t k = 0;
-    while (k < n) {
-        uint64_t step = std::min<uint64_t>(64, n - k);
-        if (std::memcmp(guest + k, mirror + k, step) == 0) {
-            k += step;
-            continue;
-        }
-        uint64_t start = k;
-        k += step;
-        while (k < n) {
-            uint64_t s2 = std::min<uint64_t>(64, n - k);
-            if (std::memcmp(guest + k, mirror + k, s2) == 0) break;
-            k += s2;
-        }
-        if (!spans.empty() && start - spans.back().second <= 256)
-            spans.back().second = k;
+    if (n >= (128ull << 10)) {
+        const uint64_t chunk = std::max<uint64_t>(65536, ((n / 8 + 63) & ~63ull));
+        std::vector<SyncSlice> slices;
+        for (uint64_t lo = 0; lo < n; lo += chunk)
+            slices.push_back({0, guest, mirror, lo, std::min<uint64_t>(lo + chunk, n), {}});
+        if (slices.size() > 1)
+            sync_pool().run(slices);
         else
-            spans.emplace_back(start, k);
+            scan_sync_slice(slices[0]);
+        for (SyncSlice& s : slices) {
+            for (auto [lo, hi] : s.spans) {
+                if (!spans.empty() && lo - spans.back().second <= 256)
+                    spans.back().second = hi;
+                else
+                    spans.emplace_back(lo, hi);
+            }
+        }
+    } else {
+        SyncSlice s{0, guest, mirror, 0, n, {}};
+        scan_sync_slice(s);
+        spans = std::move(s.spans);
     }
-    if (spans.empty()) return;
+    if (spans.empty()) {
+        if (r.clean_submits < UINT32_MAX) r.clean_submits++;
+        return;  // pure GPU buffer: zero CPU writes since last submit
+    }
+    r.clean_submits = 0;
     frame_mark_gpu_work();
+    if (pass_open()) g_brk_sync++;
     draw_end_rendering(cb, 2);
     VkMemoryBarrier pre{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     pre.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
@@ -328,18 +501,114 @@ void sync_cpu_writes_to_gpu(VkCommandBuffer cb, It it) {
 
 }  // namespace
 
-bool written_separate() {
-    static const bool on = std::getenv("NX_COMPUTE_SEPARATE") != nullptr;
-    return on;
+void written_sync_all(VkCommandBuffer cb) {
+    if (!written_gpu_resident() || g_regions.empty()) return;
+    // Run eager batch-sync at most once per replay frame (Character Select submits 2 draw lists per frame).
+    static uint64_t g_last_sync_frame = 0;
+    const uint64_t rf = replay_frame_index();
+    if (g_last_sync_frame == rf) return;
+    g_last_sync_frame = rf;
+    std::vector<It> items;
+    items.reserve(g_regions.size());
+    uint64_t total_bytes = 0;
+    for (It it = g_regions.begin(); it != g_regions.end(); ++it) {
+        Region& r = it->second;
+        if (!r.mem || !r.before || r.cpu_synced_submit == g_written_submits) continue;
+        // Skip eagerly memcmp'ing idle regions (e.g. previously hovered characters on Character Select);
+        // if a draw or dispatch touches them again, sync_cpu_writes_to_gpu() still runs full memcmp lazily.
+        if (r.last_submit + 8 < g_written_submits) continue;
+        r.cpu_synced_submit = g_written_submits;
+        items.push_back(it);
+        total_bytes += r.size;
+    }
+    if (items.empty()) return;
+    const uint64_t chunk = std::max<uint64_t>(65536, ((total_bytes / 12 + 63) & ~63ull));
+    std::vector<SyncSlice> slices;
+    slices.reserve(items.size() + 16);
+    for (uint32_t i = 0; i < items.size(); i++) {
+        It it = items[i];
+        const uint8_t* guest = it->first;
+        const uint8_t* mirror = it->second.before->data();
+        const uint64_t n = it->second.size;
+        if (total_bytes >= (128ull << 10) && n > chunk) {
+            for (uint64_t lo = 0; lo < n; lo += chunk) {
+                uint64_t hi = std::min<uint64_t>(lo + chunk, n);
+                slices.push_back({i, guest, mirror, lo, hi, {}});
+            }
+        } else {
+            slices.push_back({i, guest, mirror, 0, n, {}});
+        }
+    }
+    if (total_bytes >= (128ull << 10) && slices.size() > 1) {
+        sync_pool().run(slices);
+    } else {
+        for (SyncSlice& s : slices) scan_sync_slice(s);
+    }
+    struct PendingCopy {
+        It it;
+        std::vector<std::pair<uint64_t, uint64_t>> spans;
+    };
+    std::vector<PendingCopy> pending;
+    std::vector<uint8_t> dirty_item(items.size(), 0);
+    for (SyncSlice& s : slices) {
+        if (s.spans.empty()) continue;
+        dirty_item[s.item_idx] = 1;
+        if (!pending.empty() && pending.back().it == items[s.item_idx]) {
+            auto& dst = pending.back().spans;
+            for (auto [lo, hi] : s.spans) {
+                if (!dst.empty() && lo - dst.back().second <= 256)
+                    dst.back().second = hi;
+                else
+                    dst.emplace_back(lo, hi);
+            }
+        } else {
+            pending.push_back({items[s.item_idx], std::move(s.spans)});
+        }
+    }
+    for (uint32_t i = 0; i < items.size(); i++) {
+        Region& r = items[i]->second;
+        if (dirty_item[i])
+            r.clean_submits = 0;
+        else if (r.clean_submits < UINT32_MAX)
+            r.clean_submits++;
+    }
+    if (pending.empty()) return;
+    frame_mark_gpu_work();
+    VkMemoryBarrier pre{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    pre.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0,
+                           nullptr, 0, nullptr);
+    const uint64_t serial = frame_recording_serial();
+    for (auto& pc : pending) {
+        Region& r = pc.it->second;
+        const uint8_t* guest = pc.it->first;
+        uint8_t* mirror = r.before->data();
+        r.serial = std::max(r.serial, serial);
+        for (auto [lo, hi] : pc.spans) {
+            while (lo < hi && guest[lo] == mirror[lo]) lo++;
+            while (hi > lo && guest[hi - 1] == mirror[hi - 1]) hi--;
+            if (hi <= lo) continue;
+            uint64_t len = hi - lo;
+            Upload src = upload_alloc(len, 16);
+            std::memcpy(src.ptr, guest + lo, len);
+            std::memcpy(mirror + lo, guest + lo, len);
+            VkBufferCopy c{src.offset, r.up.offset + lo, len};
+            p_vkCmdCopyBuffer(cb, src.buffer, r.up.buffer, 1, &c);
+        }
+    }
+    VkMemoryBarrier post{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &post, 0,
+                           nullptr, 0, nullptr);
 }
 
-bool written_gpu_resident() {
-    static const bool on = [] {
-        if (written_separate()) return false;
-        const char* e = std::getenv("NX_GPU_COMPUTE_BUFFERS");
-        return e && e[0] == '1';
-    }();
-    return on;
+bool written_owns_buffer(VkBuffer buf) {
+    if (!buf || g_written_bufs.empty()) return false;
+    for (VkBuffer b : g_written_bufs)
+        if (b == buf) return true;
+    return false;
 }
 
 uint64_t wb_max_bytes() {
@@ -356,10 +625,40 @@ void written_count_bind() { g_binds++; }
 
 Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded) {
     g_binds++;
+    evict_composed_overlapping(p, size);
     const bool resident = written_gpu_resident();
     const uint64_t serial = resident ? frame_recording_serial() : 0;
+    const uint64_t balign = bind_align();
+    // Zero-allocation fast-path when `p` hits a single existing region (99.9% of steady-state compute binds).
+    if (g_reg_fast_n > 0 && g_reg_fast_n <= kRegFastMax && p < g_reg_max && p + size > g_reg_min) {
+        const uint8_t* pend = p + size;
+        It hit = g_regions.end();
+        uint32_t hits = 0;
+        for (uint32_t k = 0; k < g_reg_fast_n; k++) {
+            if (g_reg_fast[k].lo >= pend) break;
+            if (g_reg_fast[k].hi > p) {
+                hit = g_reg_fast[k].it;
+                if (++hits > 1) break;
+            }
+        }
+        if (hits == 1) {
+            const uint64_t off = uint64_t(p - hit->first);
+            if (p >= hit->first && off + size <= hit->second.size && off + padded <= hit->second.cap &&
+                (hit->second.up.offset + off) % balign == 0) {
+                if (resident) {
+                    sync_cpu_writes_to_gpu(cb, hit);
+                    hit->second.serial = std::max(hit->second.serial, serial);
+                    hit->second.last_submit = g_written_submits;
+                    hit->second.last_write_submit = g_written_submits;
+                }
+                write_after_read(cb);
+                g_shared++;
+                return at(hit, off);
+            }
+        }
+    }
     std::vector<It> old = overlapping(p, size);
-    if (It it = containing(p, size, padded, bind_align(), old); it != g_regions.end()) {
+    if (It it = containing(p, size, padded, balign, old); it != g_regions.end()) {
         if (resident) {
             sync_cpu_writes_to_gpu(cb, it);
             it->second.serial = std::max(it->second.serial, serial);
@@ -456,8 +755,10 @@ Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_
         }
     }
     if (!old.empty()) {
+        evict_composed_overlapping(lo, n);
         copy_regions(cb, old, lo, n, r.up);  // dispatch(): no render pass is open
         for (It it : old) {
+            if (resident) it->second.serial = std::max(it->second.serial, serial);
             retire_region_mem(it->second);
             g_regions.erase(it);
         }
@@ -470,7 +771,8 @@ Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_
     return at(it, off);
 }
 
-bool written_read(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, Upload& out) {
+bool written_read(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, Upload& out,
+                  uint64_t max_safe_size) {
     if (!p || !size || g_reg_fast_n == 0 || written_separate()) return false;
     const uint8_t* pend = p + size;
     if (pend <= g_reg_min || p >= g_reg_max) return false;
@@ -514,20 +816,61 @@ bool written_read(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t 
         out = at(it, uint64_t(p - it->first));
         return true;
     }
-    // Partly written, or not bindable in place: a copy of its own, the written parts copied in on the GPU. This is
-    // what the range holds at this point of the submit (later dispatches do not change it).
+    // Per-submit cache of composed reads (cleared whenever any compute/CPU/clear writes to a region).
+    const uint64_t eff_align = std::clamp<uint64_t>(align, 1, bind_align());
+    for (const ComposedEntry& ce : g_composed_cache) {
+        if (p >= ce.p && p + size <= ce.p + ce.size && p + padded <= ce.p + ce.padded) {
+            const uint64_t off = uint64_t(p - ce.p);
+            if ((ce.up.offset + off) % eff_align == 0) {
+                g_shared++, g_read = true;
+                out = {ce.up.buffer, ce.up.offset + off, ce.up.ptr + off};
+                return true;
+            }
+        }
+    }
+    // Partly written, or not bindable in place: compose fresh guest bytes + GPU-written slices once per submit
+    // (using the pointer's high-water size within the guest's bound range so multi-section meshes reuse the single
+    // composed buffer instead of breaking the pass and re-copying on every section).
+    uint64_t comp_size = size;
+    if (max_safe_size > size) {
+        if (auto mit = g_comp_multi.find(p); mit != g_comp_multi.end()) {
+            uint64_t hi = std::min<uint64_t>({mit->second, max_safe_size, 2ull << 20});
+            if (hi > comp_size) comp_size = hi;
+        }
+        if (size <= (2ull << 20)) {
+            if (g_comp_multi.size() >= 1024) g_comp_multi.clear();
+            uint64_t& mhi = g_comp_multi[p];
+            if (size > mhi) mhi = size;
+        }
+    }
+    if (comp_size > size) regions = overlapping(p, comp_size);
+    const uint64_t comp_padded = std::max(padded, comp_size);
     if (resident)
         for (It it : regions) sync_cpu_writes_to_gpu(cb, it);
+    if (pass_open()) g_brk_comp++;
+    static int comp_log = 0;
+    if (comp_log < 16) {
+        comp_log++;
+        const uint8_t* r0p = regions.empty() ? nullptr : regions[0]->first;
+        const uint64_t r0s = regions.empty() ? 0 : regions[0]->second.size;
+        const uint64_t r0u = regions.empty() ? 0 : regions[0]->second.up.offset;
+        log("nvn: composed #%d kind=%u p=%p sz=%llu pad=%llu comp=%llu align=%llu regs=%zu r0=%p+%llu(uoff=%llu) pass=%d",
+            comp_log, (unsigned)g_upload_kind, (const void*)p, (unsigned long long)size, (unsigned long long)padded,
+            (unsigned long long)comp_size, (unsigned long long)align, regions.size(), (const void*)r0p,
+            (unsigned long long)r0s, (unsigned long long)r0u, pass_open() ? 1 : 0);
+    }
     draw_end_rendering(cb, 2);
-    out = upload_alloc(std::max(padded, size), std::max<uint64_t>(align, 16));
-    std::memcpy(out.ptr, p, size);
-    if (padded > size) std::memset(out.ptr + size, 0, padded - size);
+    out = upload_alloc(comp_padded, std::max<uint64_t>(align, 16));
+    std::memcpy(out.ptr, p, comp_size);
+    if (comp_padded > comp_size) std::memset(out.ptr + comp_size, 0, comp_padded - comp_size);
     for (It it : regions)
         if (resident) {
             it->second.serial = std::max(it->second.serial, serial);
             it->second.last_submit = g_written_submits;
         }
-    copy_regions(cb, regions, p, size, out);
+    copy_regions(cb, regions, p, comp_size, out);
+    if (g_composed_cache.size() < 32) g_composed_cache.push_back({p, comp_size, comp_padded, out});
+    g_read = true;
     g_composed++;
     return true;
 }
@@ -556,7 +899,9 @@ bool written_clear_buffer(VkCommandBuffer cb, const uint8_t* p, uint64_t size, u
     if (!p || !size || g_regions.empty() || written_separate()) return false;
     std::vector<It> regions = overlapping(p, size);
     if (regions.empty()) return false;
+    evict_composed_overlapping(p, size);
     frame_mark_gpu_work();
+    if (pass_open()) g_brk_clear++;
     draw_end_rendering(cb, 2);
     VkMemoryBarrier pre{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     pre.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
@@ -603,17 +948,15 @@ bool written_indirect(VkCommandBuffer cb, const uint8_t* p) {
     return true;
 }
 
-// Per-submit & cross-submit multi-section static vertex high-water tracking (prevents multi-section UE4 meshes from
-// thrashing dedup & buffer_cache when consecutive sections request growing slices of the same vertex buffer base).
-struct VertSubSlot {
-    uint64_t gen = 0;
+// Cross-submit direct-mapped high-water table for multi-section static vertex buffers (prevents multi-section UE4
+// stage/character meshes from thrashing dedup & buffer_cache when consecutive sections request growing slices of the
+// same vertex buffer base pointer).
+struct VertMultiSlot {
     const uint8_t* p = nullptr;
-    uint64_t size = 0;
+    uint64_t max_size = 0;
 };
-constexpr uint32_t kVertSubSlots = 2048;
-VertSubSlot g_vert_sub[kVertSubSlots];
-uint64_t g_vert_sub_gen = 1;
-std::unordered_map<const uint8_t*, uint64_t> g_vert_multi;
+constexpr uint32_t kVertMultiSlots = 16384;
+VertMultiSlot g_vert_multi[kVertMultiSlots];
 
 // Direct-mapped cache of max vertex index for static index buffers (verified via head/mid/tail 3-point probe).
 struct IdxMaxSlot {
@@ -626,13 +969,19 @@ IdxMaxSlot g_idx_max[kIdxMaxSlots];
 
 bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const Cmd& c, DrawInputs& in) {
     // Vertex buffers: the bound ranges of the streams the vertex shader reads (the pipeline declares no others).
+    static uint8_t vfmt_bytes_lut[256] = {};
+    static bool vfmt_lut_init = [&] {
+        for (uint32_t f = 0; f < 256; f++) vfmt_bytes_lut[f] = uint8_t(std::max(4u, vk_block_bytes(vk_vertex_format(f))));
+        return true;
+    }();
+    (void)vfmt_lut_init;
     uint32_t max_attr_end[15] = {};
     for (const ShaderIo& io : vs->refl.inputs)
         if (io.location < g_state.attribs.size() && g_state.attribs[io.location].stream < 15) {
             const VertexAttrib& va = g_state.attribs[io.location];
             in.used |= 1u << va.stream;
-            uint32_t fmt_bytes = vk_block_bytes(vk_vertex_format(va.format));
-            max_attr_end[va.stream] = std::max(max_attr_end[va.stream], va.offset + std::max(16u, fmt_bytes));
+            uint32_t fmt_bytes = va.format < 256 ? vfmt_bytes_lut[va.format] : std::max(4u, vk_block_bytes(vk_vertex_format(va.format)));
+            max_attr_end[va.stream] = std::max(max_attr_end[va.stream], va.offset + fmt_bytes);
         }
     // UE4 sub-allocates vertices from large NVN memory pools and binds the remaining pool size (up to 64 MB) on every
     // draw. For large (>4 KB) streams, bound the uploaded bytes to the highest vertex/instance the draw actually reads.
@@ -694,8 +1043,9 @@ bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const C
         if (!(in.used >> s & 1)) continue;
         const Range& r = g_state.vertex_buffers[s];
         const uint8_t* p = r.address ? guest_bytes(r.address) : nullptr;
-        uint64_t size = p ? std::min<uint64_t>(r.size, 64ull << 20) : 0;
-        if (vert_tighten && size > 4096 && s < g_state.streams.size()) {
+        const uint64_t bound_size = p ? std::min<uint64_t>(r.size, 64ull << 20) : 0;
+        uint64_t size = bound_size;
+        if (vert_tighten && (size > 4096 || written_overlaps(p, size)) && s < g_state.streams.size()) {
             const VertexStream& st = g_state.streams[s];
             bool ok = true;
             uint64_t last = 0;
@@ -709,26 +1059,26 @@ bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const C
                 last = vcount ? uint64_t(uint32_t(c.i[0])) + vcount - 1 : 0;
             }
             if (ok) {
-                uint64_t needed = std::max<uint64_t>(last * uint64_t(st.stride) + uint64_t(max_attr_end[s]), 256);
-                uint64_t rounded = needed <= 4096 ? ((needed + 0xFFull) & ~0xFFull) : ((needed + 0xFFFull) & ~0xFFFull);
-                // Detect multi-section meshes sharing base pointer `p` within one submit so section 0 uploads the full
-                // high-water size on subsequent frames (1 dedup + permanent buffer_cache hit instead of thrashing).
-                VertSubSlot& vs_slot = g_vert_sub[(uintptr_t(p) >> 4 ^ uintptr_t(p) >> 15) & (kVertSubSlots - 1)];
-                if (vs_slot.gen == g_vert_sub_gen && vs_slot.p == p) {
-                    if (rounded > vs_slot.size) {
-                        vs_slot.size = rounded;
-                        if (rounded <= (2ull << 20)) {
-                            if (g_vert_multi.size() >= 4096) g_vert_multi.clear();
-                            uint64_t& mhi = g_vert_multi[p];
-                            if (rounded > mhi) mhi = rounded;
+                const uint64_t exact = last * uint64_t(st.stride) + uint64_t(max_attr_end[s]);
+                const bool hits_written = written_overlaps(p, std::min(exact, size));
+                uint64_t needed = hits_written ? std::max<uint64_t>(exact, 4) : std::max<uint64_t>(exact, 256);
+                uint64_t rounded = hits_written ? std::min<uint64_t>(size, (needed + 3ull) & ~3ull)
+                                                : (needed <= 4096 ? ((needed + 0xFFull) & ~0xFFull)
+                                                                  : ((needed + 0xFFFull) & ~0xFFFull));
+                if (!hits_written) {
+                    // Track the high-water slice size per base pointer `p` across draws & submits so section 0 uploads
+                    // the full mesh span once (1 dedup + permanent buffer_cache hit instead of copying 4+ growing slices).
+                    VertMultiSlot& vm =
+                        g_vert_multi[(uintptr_t(p) >> 4 ^ uintptr_t(p) >> 18) & (kVertMultiSlots - 1)];
+                    if (vm.p == p) {
+                        if (rounded > vm.max_size) {
+                            if (rounded <= (2ull << 20)) vm.max_size = rounded;
+                        } else if (vm.max_size <= size && !cache_is_unstable(p)) {
+                            rounded = vm.max_size;
                         }
+                    } else if (rounded <= (2ull << 20)) {
+                        vm = {p, rounded};
                     }
-                } else {
-                    if (auto mit = g_vert_multi.find(p); mit != g_vert_multi.end()) {
-                        if (mit->second > rounded && mit->second <= size && !cache_is_unstable(p))
-                            rounded = mit->second;
-                    }
-                    vs_slot = {g_vert_sub_gen, p, rounded};
                 }
                 if (rounded < size) {
                     static int logged = 0;
@@ -741,7 +1091,11 @@ bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const C
             }
         }
         g_upload_kind = kUploadVertex;
-        in.vertex[s] = read_upload(cb, p, size, std::max<uint64_t>((size + 15) & ~15ull, 16), 16);
+        // Vertex buffers only require 4-byte alignment in Vulkan (UE4 GPUSkinCache uses 12-byte float3 positions);
+        // passing align=4 to written_read avoids bogus mid-pass composed copies when sub-allocations aren't 16B aligned.
+        const uint64_t padded = std::max<uint64_t>((size + 15) & ~15ull, 16);
+        if (!written_read(cb, p, size, size, 4, in.vertex[s], bound_size))
+            in.vertex[s] = dedup_upload(p, size, padded, 16);
         g_upload_kind = kUploadOther;
     }
     if (!indexed) return true;
@@ -818,8 +1172,10 @@ void written_cpu_write(VkCommandBuffer cb, const uint8_t* p, uint64_t size) {
     if (!p || !size || g_regions.empty() || written_separate()) return;
     std::vector<It> regions = overlapping(p, size);
     if (regions.empty()) return;
+    evict_composed_overlapping(p, size);
     if (written_gpu_resident()) {
         frame_mark_gpu_work();
+        if (pass_open()) g_brk_cpu++;
         draw_end_rendering(cb, 2);
         Upload src = upload_alloc(size, 16);
         std::memcpy(src.ptr, p, size);
@@ -884,8 +1240,10 @@ std::vector<WriteBack> written_take() {
 }
 
 void written_reset() {
-    g_read = false;
-    g_vert_sub_gen++;
+    g_composed_cache.clear();
+    // Persistent GPU compute regions survive across submits: keep g_read sticky so the next submit emits a
+    // write_after_read barrier before overwriting a buffer that prior in-flight submits' vertex shaders still read.
+    if (!written_gpu_resident()) g_read = false;
     if (!written_gpu_resident()) {
         g_regions.clear();
         sync_reg_fast();
@@ -893,13 +1251,13 @@ void written_reset() {
     }
     g_written_submits++;
     drain_retired_written(async_gpu() ? frame_completed() : UINT64_MAX);
-    // Evict regions not written by compute within the last 8 submits (~4 frames): active per-frame compute buffers stay
-    // GPU-resident while unused cutscene/transient buffers are reclaimed promptly; sync_cpu_writes_to_gpu keeps any
-    // CPU-written sub-ranges coherent every submit.
+    // Evict regions neither written by compute nor read by graphics within the last 120 submits (~60 frames):
+    // characters with stepped anime keyframes or hitstop hold poses for 10-20+ frames without re-skinning, so
+    // evicting on last_write_submit alone would drop live GPU-resident vertex buffers and fall back to stale guest RAM.
     if (!g_regions.empty()) {
         bool changed = false;
         for (auto it = g_regions.begin(); it != g_regions.end();) {
-            if (it->second.last_write_submit + 8 < g_written_submits) {
+            if (it->second.last_submit + 120 < g_written_submits) {
                 retire_region_mem(it->second);
                 it = g_regions.erase(it);
                 changed = true;
@@ -916,10 +1274,12 @@ void written_reset() {
 
 void written_log() {
     if (g_shared + g_merged + g_composed + g_indirect)
-        log("nvn: compute ranges: %llu bindings of written copies, %llu merged, %llu reads composed on the GPU, %llu indirect",
+        log("nvn: compute ranges: %llu bindings of written copies, %llu merged, %llu reads composed on the GPU, %llu indirect (pass breaks: sync %llu cpu %llu clear %llu comp %llu)",
             (unsigned long long)g_shared, (unsigned long long)g_merged, (unsigned long long)g_composed,
-            (unsigned long long)g_indirect);
+            (unsigned long long)g_indirect, (unsigned long long)g_brk_sync, (unsigned long long)g_brk_cpu,
+            (unsigned long long)g_brk_clear, (unsigned long long)g_brk_comp);
     g_shared = g_merged = g_composed = g_indirect = 0;
+    g_brk_sync = g_brk_cpu = g_brk_clear = g_brk_comp = 0;
 }
 
 bool host_range_overlaps_gpu(const uint8_t* p, uint64_t size) {
@@ -944,6 +1304,25 @@ void host_range_release_gpu(const uint8_t* p, uint64_t size) {
     }
     sync_reg_fast();
     sync_range_index();
+}
+
+void host_range_flush_gpu(const uint8_t* p, uint64_t size) {
+    if (!host_range_overlaps_gpu(p, size)) return;
+    std::lock_guard lk(gpu_lock());
+    std::vector<It> regions = overlapping(p, size);
+    if (regions.empty()) return;
+    frame_wait_all();
+    for (It it : regions) {
+        const uint8_t* lo = std::max(p, it->first);
+        const uint8_t* hi = std::min(p + size, it->first + it->second.size);
+        if (hi <= lo) continue;
+        const uint64_t off = uint64_t(lo - it->first);
+        const uint64_t len = uint64_t(hi - lo);
+        std::memcpy(it->second.up.ptr + off, lo, len);
+        if (it->second.before && off + len <= it->second.before->size())
+            std::memcpy(it->second.before->data() + off, lo, len);
+        it->second.clean_submits = 0;
+    }
 }
 
 void host_range_invalidate_gpu(const uint8_t* p, uint64_t size) {
@@ -975,6 +1354,9 @@ bool written_overlaps_host_range(uint64_t host, uint64_t size) {
 }
 void written_release_host_range(uint64_t host, uint64_t size) {
     replay::host_range_release_gpu(reinterpret_cast<const uint8_t*>(host), size);
+}
+void written_flush_host_range(uint64_t host, uint64_t size) {
+    replay::host_range_flush_gpu(reinterpret_cast<const uint8_t*>(host), size);
 }
 void written_invalidate_host_range(uint64_t host, uint64_t size) {
     replay::host_range_invalidate_gpu(reinterpret_cast<const uint8_t*>(host), size);

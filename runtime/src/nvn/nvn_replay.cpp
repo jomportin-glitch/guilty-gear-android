@@ -7,6 +7,7 @@
 
 #include "nvn_draw_state.h"
 #include "nvn_vk.h"
+#include "platform.h"
 
 namespace nx::nvn {
 
@@ -37,8 +38,12 @@ std::shared_ptr<CmdList> submit_command_list(uint64_t handle) {
 
 void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth) {
     if (skin_lists_on()) skin_list_replayed(list, depth);
+    static const bool rprof = std::getenv("NX_REPLAY_PROFILE") && std::getenv("NX_REPLAY_PROFILE")[0] == '1';
+    static uint64_t t_draw = 0, t_disp = 0, t_clear = 0, t_state = 0, n_cmds = 0, n_draws = 0, n_disps = 0, n_uub = 0;
     for (const Cmd& c : list.cmds) {
-        cb = frame_chunk(cb, replay::g_stats.done, pass_open());  // part of the submit queued early (PLAN.md R1)
+        if (c.op == Cmd::DrawArrays || c.op == Cmd::DrawElements)
+            cb = frame_chunk(cb, replay::g_stats.done, pass_open());  // part of the submit queued early (PLAN.md R1)
+        const uint64_t tc0 = rprof ? plat::monotonic_ns() : 0;
         // NX_TRACE_CMDS=<first draw>: the ops replayed from that draw on (20000), with n, mask and a[0].
         static const char* tc = std::getenv("NX_TRACE_CMDS");
         static const uint64_t tc_from = tc ? std::strtoull(tc, nullptr, 10) : 0;
@@ -57,10 +62,14 @@ void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth
                 st.views = {};
                 if (c.blob < list.blobs.size() && list.blobs[c.blob].size() == sizeof(TargetViews))
                     std::memcpy(&st.views, list.blobs[c.blob].data(), sizeof st.views);
+                if (rprof) t_state += plat::monotonic_ns() - tc0, n_cmds++;
                 break;
             }
             case Cmd::ClearColor:
-            case Cmd::ClearDepthStencil: draw_clear(cb, st, c); break;
+            case Cmd::ClearDepthStencil:
+                draw_clear(cb, st, c);
+                if (rprof) t_clear += plat::monotonic_ns() - tc0, n_cmds++;
+                break;
             case Cmd::CallList:
                 if (depth < 8) {
                     if (auto l = submit_command_list(c.a[0])) {
@@ -81,6 +90,7 @@ void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth
                 if (gpu_profile_on()) gpu_profile_mark(cb, "texture copies");
                 replay_copy(cb, c, list);
                 if (gpu_profile_on()) gpu_profile_mark(cb, "outside passes (clears, uploads, copies)");
+                if (rprof) t_clear += plat::monotonic_ns() - tc0, n_cmds++;
                 break;
             case Cmd::CopyBufferToTexture:
             case Cmd::ClearTexture:
@@ -90,6 +100,7 @@ void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth
                     replay_buffer_copy(cb, c, list);
                 else
                     replay_clear_texture(cb, c, list);
+                if (rprof) t_clear += plat::monotonic_ns() - tc0, n_cmds++;
                 break;
             default: {
                 uint64_t dispatches_before = replay::g_stats.dispatches;
@@ -97,6 +108,25 @@ void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth
                 // NX_PIPELINED: after the submit's last dispatch the rest goes into a second command buffer.
                 if (c.op == Cmd::DispatchCompute && replay::g_stats.dispatches > dispatches_before)
                     cb = frame_after_dispatch(cb);
+                if (rprof) {
+                    const uint64_t dt = plat::monotonic_ns() - tc0;
+                    n_cmds++;
+                    if (c.op == Cmd::DrawArrays || c.op == Cmd::DrawElements) {
+                        t_draw += dt;
+                        if (++n_draws % 50000 == 0) {
+                            log("nvn list_profile (50k draws): draw=%.1fms disp=%.1fms(%llu) clear=%.1fms state=%.1fms(%llu cmds, %llu uub)",
+                                double(t_draw) / 1e6, double(t_disp) / 1e6, (unsigned long long)n_disps,
+                                double(t_clear) / 1e6, double(t_state) / 1e6, (unsigned long long)n_cmds,
+                                (unsigned long long)n_uub);
+                            t_draw = t_disp = t_clear = t_state = n_cmds = n_disps = n_uub = 0;
+                        }
+                    } else if (c.op == Cmd::DispatchCompute) {
+                        t_disp += dt, n_disps++;
+                    } else {
+                        t_state += dt;
+                        if (c.op == Cmd::UpdateUniformBuffer || c.op == Cmd::ClearBuffer) n_uub++;
+                    }
+                }
                 break;
             }
         }

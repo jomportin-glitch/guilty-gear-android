@@ -35,6 +35,9 @@ struct GpuImage {
     bool uw = false;          // NX_ULTRAWIDE: a widened render target (nvn_ultrawide.cpp)
     float res_scale = 1.0f;   // NX_RENDER_RES downscale factor (< 1.0 when downscaled)
     bool cube_compat = false; // Square 2D_ARRAY with 6n layers may be sampled as a cube map
+    uint64_t fs_drawn_frame = 0;   // replay_frame_index() when last drawn
+    uint64_t fs_skip_frame = 0;    // replay_frame_index() when last skipped under NX_FRAMESKIP
+    uint32_t fs_skip_streak = 0;   // consecutive frames in which draws to this target were skipped
 };
 
 VkDevice vk_device();
@@ -77,15 +80,18 @@ bool present_pass_wanted();
 bool present_pass_targets(VkFormat format, const std::vector<VkImage>& images, VkExtent2D extent,
                           VkSurfaceTransformFlagBitsKHR transform);
 bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop, uint32_t index,
-                         bool is_paused_redraw = false);
+                         bool is_paused_redraw = false, bool is_yuv_history = false);
 void present_pass_release();  // its views of the swapchain images, before the swapchain is destroyed
 bool present_pass_failed();   // the pass could not be made: frames are blitted, upright
 GpuImage* present_pass_test_target();  // NX_PRESENT_TEST: an offscreen "display" for the pass (headless dumps)
-// Visual frame-history ring buffer (nvn_present.cpp) for frame-by-frame visual rewind while paused.
+// Visual frame-history ring buffer (nvn_present.cpp) for frame-by-frame rewind and Instant Replay Studio.
 int present_history_capacity();
-void present_history_sync(int want_frames);
+int present_history_quality();
+bool present_history_is_yuv();
+void present_history_sync(int want_frames, int want_quality, uint32_t src_w = 0, uint32_t src_h = 0);
 void present_history_capture(VkCommandBuffer cb, GpuImage& src, const int32_t* crop);
 GpuImage* present_history_image(int rewind_offset);
+GpuImage* present_history_image_exact(int offset_from_newest);
 // nvn_bc.cpp: BC textures decoded on the CPU where the GPU has no textureCompressionBC (NX_FORCE_BC_DECODE=1 anyway).
 bool bc_host_decode(uint32_t nvn_format);         // a BC format this device cannot sample (BC6H excepted)
 VkFormat bc_decoded_format(uint32_t nvn_format);  // what it is stored as instead
@@ -146,6 +152,7 @@ void apply_write_back(const WriteBack& w);  // nvn_written.cpp
 void write_back_log(uint64_t frames);       // nvn_written.cpp: their volume and time per frame
 bool written_overlaps_host_range(uint64_t host, uint64_t size);
 void written_release_host_range(uint64_t host, uint64_t size);
+void written_flush_host_range(uint64_t host, uint64_t size);
 void written_invalidate_host_range(uint64_t host, uint64_t size);
 std::vector<WriteBack> draw_take_write_backs();  // nvn_draw.cpp: this submit's, for an asynchronous submit
 void debug_dump_textures(uint64_t frame);  // nvn_debug.cpp: NX_DUMP_TEXTURES and the requested ones
@@ -162,7 +169,15 @@ void log_device_caps(VkPhysicalDevice physical, const std::vector<VkExtensionPro
 uint32_t upload_memory_type(uint32_t bits);
 bool upload_ring_cached();
 bool native_r11g11b10();
+bool native_d24s8();
 bool ubwc_flags();  // MUTABLE_FORMAT only with a format list (nvn_caps.cpp; Android)  // NVN 0x3f as B10G11R11_UFLOAT (nvn_caps.cpp; Android)  // the upload ring's memory type (nvn_caps.cpp)
+bool optimal_layouts();  // NX_OPTIMAL_LAYOUTS=1: COLOR/DEPTH_STENCIL_ATTACHMENT_OPTIMAL + SHADER_READ_ONLY_OPTIMAL (UBWC)
+inline bool use_optimal_layout(const GpuImage& img) {
+    // Color targets only: UE4 samples SceneDepthZ while it is still attached as depth (feedback loop),
+    // which would ping-pong depth between DEPTH_STENCIL_ATTACHMENT_OPTIMAL and GENERAL 17+ times/frame.
+    return optimal_layouts() && img.aspect == VK_IMAGE_ASPECT_COLOR_BIT && !img.storage && img.levels == 1 &&
+           img.layers == 1 && img.depth == 1;
+}
 void frame_init(VkCommandPool pool, uint32_t family, VkBuffer ring, uint8_t* ring_ptr, uint64_t ring_size);
 VkCommandBuffer frame_begin(bool replay);  // NX_ASYNC_GPU, replay: submits with write-backs retired first
 VkSemaphore frame_acquire_semaphore();
@@ -174,7 +189,11 @@ void frame_abort_empty();
 void frame_wait_all();
 uint64_t frame_upload_used();
 uint64_t frame_ring_size();  // the slots' upload ring (0: synchronous submits, no ring)
+VkBuffer frame_ring_buffer();
 uint64_t frame_completed();  // the serial of the last retired submit (for free_retired_images)
+namespace replay {
+void sets_invalidate_persistent();
+}
 Upload frame_upload_alloc(uint64_t size, uint64_t align);
 VkDescriptorSet frame_descriptor_set(VkDescriptorSetLayout layout);
 // Pipelined: a submit with dispatches is split after the last one; its first part is queued at once and carries the
@@ -336,7 +355,10 @@ namespace replay {
 void dedup_reset();  // nvn_dedup.cpp
 bool written_separate();         // nvn_written.cpp (nvn_draw_state.h)
 bool written_gpu_resident();     // nvn_written.cpp: NX_GPU_COMPUTE_BUFFERS=1
+void written_sync_all(VkCommandBuffer cb);  // nvn_written.cpp: sync guest CPU writes before any render pass opens
 uint64_t written_bind_count();   // nvn_written.cpp: written_bind calls so far (a dispatch bound storage it writes)
+bool is_feedback_image(const GpuImage* img);  // nvn_draw.cpp: image is both attached and sampled in the current draw
+void handles_invalidate();       // nvn_sets.cpp: clear cached handle views when an image is freed
 void trace_nan_write_back(const uint8_t* from, const uint8_t* to, uint64_t size);  // nvn_draw_trace.cpp
 }
 

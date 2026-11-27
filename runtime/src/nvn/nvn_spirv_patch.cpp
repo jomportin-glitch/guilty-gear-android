@@ -543,6 +543,142 @@ bool strip_interlock(const std::vector<uint32_t>& in, std::vector<uint32_t>& out
     return changed;
 }
 
+// NX_FP16_FS=1: decorate safe fragment-shader color/lighting ALU and texture-sample results with RelaxedPrecision
+// (FP16 on Adreno 6xx: 2x ALU throughput and 2x GPR occupancy). UV coordinate arithmetic, FragDepth, bitcasts, and
+// int<->float conversions are backwards-tainted and kept strictly FP32 so sampling and depth precision never degrade.
+bool relax_fragment_precision(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    if (in.size() < 5) return false;
+    const uint32_t bound = in[3];
+    if (bound == 0 || bound > (1u << 20)) return false;
+    std::vector<Inst> insts;
+    insts.reserve(in.size() / 3);
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+    bool is_frag = false;
+    uint32_t glsl_id = 0, f32_id = 0;
+    size_t insert_at = in.size();
+    size_t first_fn = in.size();
+    std::vector<uint8_t> f32_type(bound, 0);
+    std::vector<uint8_t> already_relaxed(bound, 0);
+    std::vector<uint8_t> frag_depth_ptr(bound, 0);
+    std::vector<int32_t> def_inst(bound, -1);
+
+    for (size_t idx = 0; idx < insts.size(); idx++) {
+        const Inst& n = insts[idx];
+        const uint32_t* w = &in[n.at];
+        if (n.op == 15 && n.len >= 3) {  // OpEntryPoint
+            if (w[1] == 4) is_frag = true;
+        } else if (n.op == 11 && n.len >= 3) {  // OpExtInstImport
+            if (std::strcmp(reinterpret_cast<const char*>(w + 2), "GLSL.std.450") == 0) glsl_id = w[1];
+        } else if (n.op == OpDecorate && n.len >= 3 && w[1] < bound) {
+            if (w[2] == 0) already_relaxed[w[1]] = 1;  // DecorationRelaxedPrecision
+            else if (w[2] == 11 && n.len >= 4 && w[3] == 24) frag_depth_ptr[w[1]] = 1;  // BuiltIn FragDepth
+        } else if (n.op == OpTypeFloat && n.len == 3 && w[2] == 32 && w[1] < bound) {
+            f32_id = w[1];
+            f32_type[w[1]] = 1;
+        } else if (n.op == OpTypeVector && n.len == 4 && w[1] < bound && f32_id && w[2] == f32_id) {
+            f32_type[w[1]] = 1;
+        } else if (n.op == OpFunction) {
+            if (first_fn == in.size()) first_fn = n.at;
+        }
+        if (insert_at == in.size() && ((n.op >= 19 && n.op <= 39) || (n.op >= 41 && n.op <= 52) || n.op == 54 || n.op == 59))
+            insert_at = n.at;
+        if (first_fn != in.size() && n.len >= 3 && n.op != 62 && n.op != 63 && n.op != 248 && n.op != 54 &&
+            n.op != 56 && n.op != 246 && n.op != 247 && (n.op < 249 || n.op > 256)) {
+            if (w[2] < bound) def_inst[w[2]] = int32_t(idx);
+        }
+        if ((n.op == OpAccessChain || n.op == OpInBoundsAccessChain) && n.len >= 4 && w[2] < bound && w[3] < bound &&
+            frag_depth_ptr[w[3]])
+            frag_depth_ptr[w[2]] = 1;
+    }
+    if (!is_frag || !f32_id || first_fn == in.size() || insert_at == in.size()) return false;
+
+    // Backwards-taint every SSA value feeding texture coordinates, Dref, LOD/Grad, FragDepth, bitcasts, or int conversions.
+    std::vector<uint8_t> tainted(bound, 0);
+    std::vector<uint32_t> work;
+    work.reserve(256);
+    auto taint = [&](uint32_t id) {
+        if (id < bound && !tainted[id]) {
+            tainted[id] = 1;
+            if (def_inst[id] >= 0) work.push_back(id);
+        }
+    };
+    for (const Inst& n : insts) {
+        if (n.at < first_fn) continue;
+        const uint32_t* w = &in[n.at];
+        if ((n.op >= 87 && n.op <= 97) && n.len >= 5) {  // OpImageSample*, OpImageFetch, OpImageGather*
+            taint(w[4]);  // coordinate
+            for (uint32_t k = 5; k < n.len; k++)
+                if (w[k] < bound && def_inst[w[k]] >= 0) taint(w[k]);
+        } else if ((n.op == 109 || n.op == 110 || n.op == 111 || n.op == 112 || n.op == 124) && n.len >= 4) {
+            taint(w[2]);  // OpConvertFToU/S, OpConvertS/UToF, OpBitcast
+            taint(w[3]);
+        } else if (n.op == 62 && n.len >= 3 && w[1] < bound && frag_depth_ptr[w[1]]) {
+            taint(w[2]);  // OpStore to FragDepth
+        }
+    }
+    while (!work.empty()) {
+        uint32_t id = work.back();
+        work.pop_back();
+        const Inst& n = insts[size_t(def_inst[id])];
+        const uint32_t* w = &in[n.at];
+        uint32_t first_op = 3, end_op = n.len;
+        if (n.op == 12) first_op = 5;                                 // OpExtInst: skip set and ext opcode
+        else if (n.op == 79) end_op = std::min<uint32_t>(n.len, 5);   // OpVectorShuffle: 2 vec operands
+        else if (n.op == 81) end_op = std::min<uint32_t>(n.len, 4);   // OpCompositeExtract: 1 composite operand
+        else if (n.op == 82) end_op = std::min<uint32_t>(n.len, 5);   // OpCompositeInsert: obj + composite
+        else if (n.op == 245) {                                       // OpPhi: (val, block) pairs
+            for (uint32_t k = 3; k + 1 < n.len; k += 2) taint(w[k]);
+            continue;
+        }
+        for (uint32_t k = first_op; k < end_op; k++) taint(w[k]);
+    }
+
+    auto safe_glsl = [](uint32_t ext) -> bool {
+        switch (ext) {
+            case 4: case 6: case 8: case 9: case 10: case 13: case 14: case 26: case 28: case 30:
+            case 31: case 32: case 37: case 40: case 43: case 46: case 48: case 49: case 50:
+            case 66: case 67: case 68: case 69: case 71: return true;
+            default: return false;
+        }
+    };
+
+    std::vector<uint32_t> decs;
+    decs.reserve(256);
+    for (const Inst& n : insts) {
+        if (n.at < first_fn || n.len < 4) continue;
+        const uint32_t* w = &in[n.at];
+        if (w[1] >= bound || !f32_type[w[1]] || w[2] >= bound || tainted[w[2]] || already_relaxed[w[2]]) continue;
+        bool ok = false;
+        switch (n.op) {
+            case 79: case 80: case 81: case 87: case 88: case 95:
+            case 127: case 129: case 131: case 133: case 136: case 142: case 148: case 169:
+                ok = true;
+                break;
+            case 12:  // OpExtInst GLSL.std.450
+                ok = glsl_id && n.len >= 6 && w[3] == glsl_id && safe_glsl(w[4]);
+                break;
+            default: break;
+        }
+        if (ok) {
+            already_relaxed[w[2]] = 1;
+            decs.push_back((3u << 16) | OpDecorate);
+            decs.push_back(w[2]);
+            decs.push_back(0u);  // DecorationRelaxedPrecision
+        }
+    }
+    if (decs.empty()) return false;
+    out.reserve(in.size() + decs.size());
+    out.assign(in.begin(), in.begin() + long(insert_at));
+    out.insert(out.end(), decs.begin(), decs.end());
+    out.insert(out.end(), in.begin() + long(insert_at), in.end());
+    return true;
+}
+
 uint32_t unwritten_inputs(const ShaderInfo* vs, const ShaderInfo* fs) {
     uint32_t mask = 0;
     if (!vs || !fs) return 0;
@@ -590,6 +726,13 @@ std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, u
         return e && std::atoi(e) != 0;
     }();
     if (fc && s->stage != ShaderStage::Compute && preserve_inf_nan(code, next)) code.swap(next);
+    static const bool fp16_fs = [] {
+        const char* e = std::getenv("NX_FP16_FS");
+        bool v = e && e[0] == '1';
+        if (v) log("nvn/vk: fragment shader FP16 RelaxedPrecision pass enabled (NX_FP16_FS=1)");
+        return v;
+    }();
+    if (fp16_fs && s->stage == ShaderStage::Fragment && relax_fragment_precision(code, next)) code.swap(next);
     return code;
 }
 

@@ -191,16 +191,161 @@ void game::after_init() {
     set_default_env("NX_JIT_SHADERS", "1");
     set_default_env("NX_ORIGIN_MODE", "0");
     set_default_env("NX_BUFFER_CACHE", "1");
+    set_default_env("NX_GPU_COMPUTE_BUFFERS", "1");
+    set_default_env("NX_IMAGE_STORAGE", "0");
+    set_default_env("NX_D24S8", "1");
+    set_default_env("NX_OPTIMAL_LAYOUTS", "1");
+    set_default_env("NX_DONT_CARE_FULLSCREEN", "1");
+    set_default_env("NX_FP16_FS", "0");
     set_default_env("NX_REPLAY_THREAD", "1");
+    set_default_env("NX_REPLAY_AHEAD", "2");
+    set_default_env("NX_SYNC_SUBMIT", "0");
     set_default_env("NX_FRAMESKIP", "1");
     set_default_env("NX_FRAMESKIP_MAX", "1");
-    set_default_env("NX_SKIP_COMPUTE_WARM", "1");
+    set_default_env("NX_FRAMESKIP_THRESHOLD_MS", "2");
+    set_default_env("NX_SKIP_COMPUTE_WARM", "0");
     set_default_env("NX_WB_MAX_KB", "768");
     set_default_env("NX_FULL_RENDER_AREA", "1");
     set_default_env("NX_PASS_BARRIER_NARROW", "1");
-    set_default_env("NX_SUBMIT_CHUNK_DRAWS", "150");
-    set_default_env("NX_PIPELINED", "6");
-    set_default_env("NX_UPLOAD_RING_MB", "128");
+    set_default_env("NX_SUBMIT_CHUNK_DRAWS", "0");
+    set_default_env("NX_PIPELINED", "4");
+    set_default_env("NX_UPLOAD_RING_MB", "64");
+    set_default_env("NX_GGST_PERF_INI", "1");
+    set_default_env("NX_GGST_SCREEN_PCT", "85");
+    set_default_env("NX_CAPTURE_SCALE", "0.5");
+
+    // Inject UE4 mobile/low-spec CVars via UserEngine.ini + UserDeviceProfiles.ini + UserGameUserSettings.ini
+    // (highest priority in UE4's FConfigCacheIni chain on Switch) to cut heavy post-processing (TAA, 14-pass Bloom,
+    // DoF, SSAO, Fog, dynamic shadow maps), switch SceneColor to native 32-bit R11G11B10F (half bandwidth), reduce
+    // BasePass ALU/LOD/TMU pressure, and run 3D scene at NX_GGST_SCREEN_PCT% while keeping crisp native 720p HUD/UI.
+    // Set NX_GGST_PERF_INI=0 to restore stock Switch visuals.
+    const char* perf_ini = std::getenv("NX_GGST_PERF_INI");
+    if (perf_ini && perf_ini[0] == '1') {
+        const char* pct_env = std::getenv("NX_GGST_SCREEN_PCT");
+        const std::string pct = (pct_env && pct_env[0]) ? std::string(pct_env) : std::string("60");
+        std::string engine_ini =
+            "[SystemSettings]\n"
+            "r.BloomQuality=0\n"
+            "r.PostProcessAAQuality=0\n"
+            "r.DefaultFeature.AntiAliasing=0\n"
+            "r.DepthOfFieldQuality=0\n"
+            "r.MotionBlurQuality=0\n"
+            "r.LensFlareQuality=0\n"
+            "r.SceneColorFringeQuality=0\n"
+            "r.EyeAdaptationQuality=0\n"
+            "r.FastBlurThreshold=0\n"
+            "r.Tonemapper.Quality=0\n"
+            "r.AmbientOcclusionLevels=0\n"
+            "r.AmbientOcclusionRadiusScale=0\n"
+            "r.ShadowQuality=1\n"
+            "r.Shadow.MaxResolution=256\n"
+            "r.Shadow.MaxCSMResolution=512\n"
+            "r.Shadow.CSM.MaxCascades=1\n"
+            "r.AllowLandscapeShadows=0\n"
+            "r.TranslucencyVolumeBlur=0\n"
+            "r.LightFunctionQuality=0\n"
+            "r.CapsuleShadows=0\n"
+            "r.ContactShadows=0\n"
+            "r.AllowPointLightCubemapShadows=0\n"
+            "r.Forward.LightGridPixelSize=128\n"
+            "r.Fog=0\n"
+            "r.VolumetricFog=0\n"
+            "r.DetailMode=0\n"
+            "r.RefractionQuality=0\n"
+            "r.SeparateTranslucency=0\n"
+            "r.TranslucencyLightingVolumeDim=16\n"
+            "r.SSR.Quality=0\n"
+            "r.SSS.Scale=0\n"
+            "r.HZBOcclusion=0\n"
+            "r.SceneColorFormat=3\n"
+            "r.MaterialQualityLevel=1\n"
+            "r.ViewDistanceScale=0.4\n"
+            "r.SkeletalMeshLODBias=1\n"
+            "r.ForceLOD=1\n"
+            "r.StaticMeshLODDistanceScale=2.5\n"
+            "r.MipMapLODBias=1\n"
+            "r.EmitterSpawnRateScale=0.5\n"
+            "fx.MaxCPUParticlesPerEmitter=20\n"
+            "r.ParticleLODBias=2\n"
+            "r.MaxAnisotropy=1\n"
+            "r.Upscale.Quality=1\n"
+            "r.Tonemapper.Sharpen=0.8\n"
+            "r.DynamicRes.OperationMode=0\n"
+            "r.ScreenPercentage=" + pct + "\n"
+            "\n"
+            "[/Script/Engine.RendererSettings]\n"
+            "r.DefaultFeature.Bloom=False\n"
+            "r.DefaultFeature.AmbientOcclusion=False\n"
+            "r.DefaultFeature.AmbientOcclusionStaticFraction=False\n"
+            "r.DefaultFeature.AutoExposure=False\n"
+            "r.DefaultFeature.MotionBlur=False\n"
+            "r.DefaultFeature.LensFlare=False\n"
+            "r.DefaultFeature.AntiAliasing=0\n"
+            "r.SeparateTranslucency=False\n";
+
+        auto make_dp_section = [&](const char* name) {
+            return std::string("[") + name + "]\n"
+                "+CVars=r.BloomQuality=0\n"
+                "+CVars=r.PostProcessAAQuality=0\n"
+                "+CVars=r.DefaultFeature.AntiAliasing=0\n"
+                "+CVars=r.DepthOfFieldQuality=0\n"
+                "+CVars=r.MotionBlurQuality=0\n"
+                "+CVars=r.LensFlareQuality=0\n"
+                "+CVars=r.SceneColorFringeQuality=0\n"
+                "+CVars=r.EyeAdaptationQuality=0\n"
+                "+CVars=r.Tonemapper.Quality=0\n"
+                "+CVars=r.AmbientOcclusionLevels=0\n"
+                "+CVars=r.ShadowQuality=1\n"
+                "+CVars=r.Shadow.MaxResolution=256\n"
+                "+CVars=r.Shadow.MaxCSMResolution=512\n"
+                "+CVars=r.Shadow.CSM.MaxCascades=1\n"
+                "+CVars=r.AllowLandscapeShadows=0\n"
+                "+CVars=r.TranslucencyVolumeBlur=0\n"
+                "+CVars=r.LightFunctionQuality=0\n"
+                "+CVars=r.CapsuleShadows=0\n"
+                "+CVars=r.ContactShadows=0\n"
+                "+CVars=r.Forward.LightGridPixelSize=128\n"
+                "+CVars=r.Fog=0\n"
+                "+CVars=r.RefractionQuality=0\n"
+                "+CVars=r.SeparateTranslucency=0\n"
+                "+CVars=r.SSR.Quality=0\n"
+                "+CVars=r.SSS.Scale=0\n"
+                "+CVars=r.HZBOcclusion=0\n"
+                "+CVars=r.SceneColorFormat=3\n"
+                "+CVars=r.MaterialQualityLevel=1\n"
+                "+CVars=r.DetailMode=0\n"
+                "+CVars=r.ViewDistanceScale=0.4\n"
+                "+CVars=r.SkeletalMeshLODBias=1\n"
+                "+CVars=r.ForceLOD=1\n"
+                "+CVars=r.StaticMeshLODDistanceScale=2.5\n"
+                "+CVars=r.MipMapLODBias=1\n"
+                "+CVars=r.MaxAnisotropy=1\n"
+                "+CVars=r.Upscale.Quality=1\n"
+                "+CVars=r.Tonemapper.Sharpen=0.8\n"
+                "+CVars=r.DynamicRes.OperationMode=0\n"
+                "+CVars=r.ScreenPercentage=" + pct + "\n\n";
+        };
+        std::string dp_ini = make_dp_section("Switch DeviceProfile") +
+                             make_dp_section("SwitchHandheld DeviceProfile") +
+                             make_dp_section("SwitchConsole DeviceProfile");
+
+        std::string gus_ini =
+            "[ScalabilityGroups]\n"
+            "sg.ResolutionQuality=" + pct + ".000000\n"
+            "sg.ViewDistanceQuality=0\n"
+            "sg.AntiAliasingQuality=0\n"
+            "sg.ShadowQuality=1\n"
+            "sg.PostProcessQuality=0\n"
+            "sg.TextureQuality=1\n"
+            "sg.EffectsQuality=1\n"
+            "sg.FoliageQuality=0\n"
+            "sg.ShadingQuality=1\n";
+
+        add_virtual_file("RED/Config/UserEngine.ini", engine_ini);
+        add_virtual_file("RED/Config/UserDeviceProfiles.ini", dp_ini);
+        add_virtual_file("RED/Config/UserGameUserSettings.ini", gus_ini);
+        log("ggst: injected low-spec 60fps UE4 config (ScreenPercentage=%s, R11G11B10F, LOD1)", pct.c_str());
+    }
 }
 
 void game::renderer_start() {}

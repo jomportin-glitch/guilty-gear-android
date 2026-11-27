@@ -137,6 +137,7 @@ struct ShaderReflection {
     std::vector<ShaderIo> inputs, outputs;         // Location-decorated Input/Output variables (not built-ins)
     std::vector<uint32_t> builtins_in, builtins_out;  // SPIR-V BuiltIn values (on variables or block members)
     bool uses_support_buffer = false;
+    bool has_kill = false;  // fragment shader executes OpKill / OpDemoteToHelperInvocation / OpTerminateInvocation
 
     const DescriptorBinding* find(uint32_t set, uint32_t binding) const;
     // Vertex: the attribute locations the shader reads. Fragment: the render targets it writes.

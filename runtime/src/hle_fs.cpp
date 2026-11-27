@@ -83,9 +83,11 @@ struct File {
     std::string path;
     const nxi::GameImage::Entry* entry = nullptr;  // a RomFS file of the game image (f is null)
     int aoc_index = -1;                            // -1 = main RomFS, >= 0 = AOC/DLC index
+    const std::string* vdata = nullptr;            // in-memory virtual file (f is null)
     File(FILE* file, std::string p) : f(file), path(std::move(p)) {}
     File(const nxi::GameImage::Entry* e, int aoc, std::string p)
         : f(nullptr), path(std::move(p)), entry(e), aoc_index(aoc) {}
+    File(const std::string* v, std::string p) : f(nullptr), path(std::move(p)), vdata(v) {}
     File(const File&) = delete;  // owns the FILE: one instance only
     File& operator=(const File&) = delete;
     ~File() {
@@ -501,16 +503,9 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
     std::string guest = cstr(c.x[1]);
     fs::path p = resolve(guest);
     int mode = int(c.x[2]);
-    if (const std::string* v = find_virtual(p)) {  // served from memory, through a temporary file
-        FILE* f = std::tmpfile();
-        if (!f) {
-            c.x[0] = kPathNotFound;
-            return;
-        }
-        std::fwrite(v->data(), 1, v->size(), f);
-        std::fflush(f);
+    if (const std::string* v = find_virtual(p)) {  // served directly from memory (works on Android without /tmp)
         uint64_t h = g_next++;
-        g_files[h] = std::make_shared<File>(f, guest);
+        g_files[h] = std::make_shared<File>(v, guest);
         st<uint64_t>(c.x[0], h);
         note_open("OpenFile", guest, "virtual");
         if (trace_fs()) log("fs: OpenFile(%s) -> virtual, %zu bytes", guest.c_str(), v->size());
@@ -588,6 +583,11 @@ void GetFileSize(CPU& c) {  // (s64* out, FileHandle)
         c.x[0] = kTargetNotFound;
         return;
     }
+    if (file->vdata) {
+        st<int64_t>(c.x[0], int64_t(file->vdata->size()));
+        c.x[0] = kOk;
+        return;
+    }
     if (file->entry) {
         st<int64_t>(c.x[0], int64_t(file->entry->size));
         c.x[0] = kOk;
@@ -612,6 +612,12 @@ uint64_t read_at(const File& file, int64_t off, uint64_t buf, uint64_t size) {
         return e ? std::strtoull(e, nullptr, 10) * 1000ull : 0ull;
     }();
     if (delay_ns) plat::sleep_ns(delay_ns);
+    if (file.vdata) {
+        if (off < 0 || uint64_t(off) >= file.vdata->size()) return 0;
+        uint64_t n = std::min<uint64_t>(size, file.vdata->size() - uint64_t(off));
+        std::memcpy(reinterpret_cast<void*>(buf), file.vdata->data() + off, n);
+        return n;
+    }
     uint64_t t0 = plat::monotonic_ns();
     uint64_t n = file.entry ? image_read(file.aoc_index, *file.entry, uint64_t(off), reinterpret_cast<void*>(buf), size)
                             : plat::read_at(file.f, off, reinterpret_cast<void*>(buf), size);

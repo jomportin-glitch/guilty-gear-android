@@ -4,12 +4,16 @@
 // inline uniform updates (UpdateUniformBuffer, which invalidates what it overlaps) and compute results (ranges a
 // dispatch writes are read from their written copy, nvn_written.cpp, and invalidated here): a copy made once can
 // serve every later draw of the submit that binds the same bytes.
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "nvn_draw_state.h"
 
@@ -25,21 +29,53 @@ struct Entry {
     uint64_t size = 0, padded = 0;
     Upload upload;
 };
-// By host address; several sizes of one address are rare, so the latest one is kept.
-std::map<const uint8_t*, Entry> g_copies;
-uint64_t g_saved = 0, g_copied = 0;
-
-// In front of the map (a tree walk per bound buffer of every draw, and most are hits): a slot per address hash with a
-// copy of that address's entry in g_copies. A slot of the current generation always equals the map's entry: both are
-// written together, dedup_invalidate clears the slot of each entry it erases, dedup_reset starts a new generation.
-struct Front {
+// Flat open-addressed generation-stamped table: zero heap allocations per submit, O(1) dedup_reset().
+struct DedupSlot {
     const uint8_t* p = nullptr;
     uint64_t generation = 0;
     Entry entry;
 };
-Front g_front[4096];
+constexpr uint32_t kDedupSlots = 16384;
+DedupSlot g_table[kDedupSlots];
+std::vector<uint32_t> g_active;
 uint64_t g_generation = 1;
-Front& front_of(const uint8_t* p) { return g_front[(uintptr_t(p) >> 4 ^ uintptr_t(p) >> 16) & 4095]; }
+uint64_t g_saved = 0, g_copied = 0;
+uint64_t g_copied_kind[kUploadKinds] = {};
+uint64_t g_copied_count[kUploadKinds] = {};
+
+inline uint32_t dedup_hash(const uint8_t* p) {
+    uint64_t x = uintptr_t(p);
+    x = (x ^ (x >> 16)) * 0x9E3779B97F4A7C15ull;
+    return uint32_t(x >> 32) & (kDedupSlots - 1);
+}
+
+DedupSlot* dedup_find(const uint8_t* p) {
+    uint32_t idx = dedup_hash(p);
+    for (uint32_t step = 0; step < 32; step++) {
+        DedupSlot& s = g_table[(idx + step) & (kDedupSlots - 1)];
+        if (s.generation != g_generation) return nullptr;
+        if (s.p == p) return &s;
+    }
+    return nullptr;
+}
+
+void dedup_insert(const uint8_t* p, const Entry& e) {
+    if (g_active.size() >= kDedupSlots / 2) return;
+    uint32_t idx = dedup_hash(p);
+    for (uint32_t step = 0; step < 32; step++) {
+        uint32_t at = (idx + step) & (kDedupSlots - 1);
+        DedupSlot& s = g_table[at];
+        if (s.generation != g_generation) {
+            s = {p, g_generation, e};
+            g_active.push_back(at);
+            return;
+        }
+        if (s.p == p) {
+            s.entry = e;
+            return;
+        }
+    }
+}
 
 // NX_UPLOAD_STATS: bytes copied per kind, and of those the bytes equal to the last copy of the same address and size.
 struct KindStats {
@@ -81,14 +117,8 @@ Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t a
         return u;
     }
     static const bool off = std::getenv("NX_NO_DEDUP") != nullptr;  // bisecting: a fresh copy every time
-    Front& f = front_of(p);
-    const Entry* e = nullptr;
-    if (!off && f.generation == g_generation && f.p == p) {
-        e = &f.entry;  // the map's entry for p
-    } else if (auto it = off ? g_copies.end() : g_copies.find(p); it != g_copies.end()) {
-        f = {p, g_generation, it->second};
-        e = &f.entry;
-    }
+    DedupSlot* slot = off ? nullptr : dedup_find(p);
+    const Entry* e = slot ? &slot->entry : nullptr;
     static const bool vert_tighten = !(std::getenv("NX_VERT_TIGHTEN") && std::getenv("NX_VERT_TIGHTEN")[0] == '0');
     if (e && ((vert_tighten && g_upload_kind == kUploadVertex) ? (e->size >= size && e->padded >= padded)
                                                                : (e->size == size && e->padded == padded)) &&
@@ -98,34 +128,40 @@ Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t a
     }
     Upload u;
     if (g_upload_kind != kUploadOther && cache_upload(p, size, padded, align, u)) {  // nvn_buffer_cache.cpp
-        g_copies[p] = {size, padded, u};
-        f = {p, g_generation, {size, padded, u}};
+        if (!off) dedup_insert(p, {size, padded, u});
         return u;
     }
     u = upload_alloc(padded, align);
     std::memcpy(u.ptr, p, size);
     if (padded > size) std::memset(u.ptr + size, 0, padded - size);
     if (upload_stats_on()) count_copy(p, size);
-    g_copies[p] = {size, padded, u};
-    f = {p, g_generation, {size, padded, u}};
+    if (!off) dedup_insert(p, {size, padded, u});
     g_copied += padded;
+    const int uk = g_upload_kind < kUploadKinds ? g_upload_kind : kUploadOther;
+    g_copied_kind[uk] += padded;
+    g_copied_count[uk]++;
     return u;
 }
 
-void dedup_reset() { g_copies.clear(), g_generation++; }
+void dedup_reset() {
+    g_active.clear();
+    g_generation++;
+}
 
 void dedup_invalidate(const uint8_t* p, uint64_t size) {
-    // Entries starting before p may still reach into it: look back over the few that can.
-    auto it = g_copies.lower_bound(p + size);
-    while (it != g_copies.begin()) {
-        --it;
-        if (it->first + it->second.size <= p) {
-            if (p - it->first > (64ll << 20)) break;  // nothing larger than 64 MB is copied
+    if (!p || !size || g_active.empty()) return;
+    const uint8_t* pend = p + size;
+    size_t kept = 0;
+    for (uint32_t at : g_active) {
+        DedupSlot& s = g_table[at];
+        if (s.generation != g_generation) continue;
+        if (s.p < pend && s.p + s.entry.size > p) {
+            s.generation = 0;
             continue;
         }
-        if (Front& f = front_of(it->first); f.p == it->first) f.generation = 0;
-        it = g_copies.erase(it);
+        g_active[kept++] = at;
     }
+    g_active.resize(kept);
 }
 
 // c[0], the NVN driver's constants, as far as shaders read them (docs/nvn/TRANSLATOR.md): buffer descriptors
@@ -151,10 +187,19 @@ std::array<uint8_t, 0x1000> driver_constants(ShaderStage stage, int st) {
     return c0;
 }
 
+void dedup_live_log(uint64_t) {}
+
 void dedup_log() {
     if (g_copied + g_saved)
-        log("nvn: uploads copied %.1f MB, reused %.1f MB", double(g_copied) / 1e6, double(g_saved) / 1e6);
+        log("nvn: uploads copied %.1f MB (vtx %.1f/%llu, idx %.1f/%llu, blk %.1f/%llu, oth %.1f/%llu), reused %.1f MB",
+            double(g_copied) / 1e6,
+            double(g_copied_kind[kUploadVertex]) / 1e6, (unsigned long long)g_copied_count[kUploadVertex],
+            double(g_copied_kind[kUploadIndex]) / 1e6, (unsigned long long)g_copied_count[kUploadIndex],
+            double(g_copied_kind[kUploadBlock]) / 1e6, (unsigned long long)g_copied_count[kUploadBlock],
+            double(g_copied_kind[kUploadOther]) / 1e6, (unsigned long long)g_copied_count[kUploadOther],
+            double(g_saved) / 1e6);
     g_copied = g_saved = 0;
+    for (int k = 0; k < kUploadKinds; k++) g_copied_kind[k] = g_copied_count[k] = 0;
     static const char* names[kUploadKinds] = {"other", "vertex", "index", "uniform/storage"};
     for (int k = 0; k < kUploadKinds; k++) {
         KindStats& s = g_kind[k];

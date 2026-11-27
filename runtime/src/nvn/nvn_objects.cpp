@@ -17,6 +17,7 @@
 namespace nx::nvn {
 
 std::recursive_mutex& gpu_lock();  // nvn_vk.cpp
+bool pipelined();                  // nvn_frames.cpp
 
 // ---- GPU virtual addresses --------------------------------------------------------------------------------------
 
@@ -116,9 +117,9 @@ void MemoryPoolInitialize(CPU& c) {
 }
 
 void MemoryPoolFinalize(CPU& c) {
-    wait_submits_so_far(kWaitInvalidate);  // a submit replayed on another thread may still read it
-    worker_finish();                    // the replay thread may still read it
-    gpu_wait(gpu_write_back_serial());  // NX_ASYNC_GPU: no compute result lands in freed memory
+    wait_submits_so_far(kWaitFinalize);  // a submit replayed on another thread may still read it
+    if (!pipelined()) worker_finish();   // under pipelined(), wait_submits_so_far already waited on all gpu_submits
+    gpu_wait(gpu_write_back_serial());   // NX_ASYNC_GPU: no compute result lands in freed memory
     if (auto* p = get<MemoryPool>(c.x[0])) {
         written_release_host_range(p->memory, p->size);
         pool_unregister(p), command_memory_released(p->gpu, p->size);
@@ -188,7 +189,7 @@ void MemoryPoolFlushMappedRange(CPU& c) {
         uint64_t len = std::min<uint64_t>(size, mp->size - off);
         if (written_overlaps_host_range(mp->memory + off, len)) {
             worker_finish();
-            written_release_host_range(mp->memory + off, len);
+            written_flush_host_range(mp->memory + off, len);
         }
     }
     std::lock_guard lk(objects_lock());
@@ -216,8 +217,8 @@ void MemoryPoolFlushMappedRange(CPU& c) {
 }
 // The CPU is about to read what the GPU wrote: with NX_ASYNC_GPU, compute results still in flight are waited for.
 void MemoryPoolInvalidateMappedRange(CPU& c) {
-    wait_submits_so_far(kWaitFinalize);  // a submit replayed on another thread: its results first (nvn_queue.cpp)
-    worker_finish();  // compute results reach guest memory when their submit is replayed and done
+    wait_submits_so_far(kWaitInvalidate);  // a submit replayed on another thread: its results first (nvn_queue.cpp)
+    if (!pipelined()) worker_finish();
     gpu_wait(gpu_write_back_serial());
     if (auto* mp = get<MemoryPool>(c.x[0]); mp && mp->memory && c.x[1] < mp->size) {
         uint64_t len = std::min<uint64_t>(c.x[2], mp->size - c.x[1]);

@@ -21,8 +21,9 @@ using namespace nx::vk;
 
 namespace {
 
-// Formats, then the load operations of the colours, the depth and the stencil (0 for the compatible variant).
-using PassKey = std::array<uint32_t, 8 + 1 + 1 + 8 + 2>;
+// Formats, load operations of colours/depth/stencil, and layout mask (bit c: colour c COLOR_ATTACHMENT_OPTIMAL,
+// bit 8: depth DEPTH_STENCIL_ATTACHMENT_OPTIMAL; 0 = GENERAL, which is also the compatible variant).
+using PassKey = std::array<uint32_t, 8 + 1 + 1 + 8 + 2 + 1>;
 std::map<PassKey, VkRenderPass> g_passes;
 
 struct FramebufferKey {
@@ -37,12 +38,15 @@ uint64_t g_framebuffers_made = 0;
 VkRenderPass make_pass(const PassKey& k, uint32_t count) {
     VkAttachmentDescription att[9]{};
     VkAttachmentReference refs[8]{}, dref{};
+    const uint32_t layout_mask = k[20];
     uint32_t n = 0;
     for (uint32_t c = 0; c < count; c++) {
         if (!k[c]) {
             refs[c] = {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED};
             continue;
         }
+        const bool opt = (layout_mask >> c & 1u) != 0;
+        const VkImageLayout lay = opt ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
         VkAttachmentDescription& a = att[n];
         a.format = VkFormat(k[c]);
         a.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -50,14 +54,17 @@ VkRenderPass make_pass(const PassKey& k, uint32_t count) {
         a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-        refs[c] = {n++, VK_IMAGE_LAYOUT_GENERAL};
+        a.initialLayout = lay;
+        a.finalLayout = opt ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        refs[c] = {n++, lay};
     }
     VkSubpassDescription sp{};
     sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     sp.colorAttachmentCount = count;
     sp.pColorAttachments = refs;
     if (k[8]) {
+        const bool dopt = (layout_mask >> 8 & 1u) != 0;
+        const VkImageLayout dlay = dopt ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
         VkAttachmentDescription& a = att[n];
         a.format = VkFormat(k[8]);
         a.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -67,8 +74,9 @@ VkRenderPass make_pass(const PassKey& k, uint32_t count) {
         a.stencilLoadOp = !st ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
                               : k[19] ? VkAttachmentLoadOp(k[19] - 1) : VK_ATTACHMENT_LOAD_OP_LOAD;
         a.stencilStoreOp = st ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-        dref = {n++, VK_IMAGE_LAYOUT_GENERAL};
+        a.initialLayout = dlay;
+        a.finalLayout = dopt ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        dref = {n++, dlay};
         sp.pDepthStencilAttachment = &dref;
     }
     VkRenderPassCreateInfo ci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
@@ -81,13 +89,15 @@ VkRenderPass make_pass(const PassKey& k, uint32_t count) {
     return rp;
 }
 
-VkRenderPass pass_for(uint32_t count, const VkFormat* colors, VkFormat depth, const uint32_t* loads) {
+VkRenderPass pass_for(uint32_t count, const VkFormat* colors, VkFormat depth, const uint32_t* loads,
+                      uint32_t layout_mask = 0) {
     PassKey k{};
     count = count > 8 ? 8 : count;
     for (uint32_t c = 0; c < count; c++) k[c] = uint32_t(colors[c]);
     k[8] = uint32_t(depth), k[9] = count;
     if (loads)
         for (uint32_t c = 0; c < 10; c++) k[10 + c] = loads[c];
+    k[20] = layout_mask;
     auto it = g_passes.find(k);
     if (it != g_passes.end()) return it->second;
     return g_passes[k] = make_pass(k, count);
@@ -118,6 +128,7 @@ void begin_render_pass(VkCommandBuffer cb, uint32_t count, const VkFormat* forma
     count = count > 8 ? 8 : count;
     VkFormat fmt[8];
     uint32_t loads[10] = {};  // load operation + 1 (0: the compatible variant's LOAD)
+    uint32_t layout_mask = 0;
     FramebufferKey fk;
     VkClearValue clears[9]{};
     uint32_t n = 0;
@@ -125,6 +136,7 @@ void begin_render_pass(VkCommandBuffer cb, uint32_t count, const VkFormat* forma
         fmt[c] = colors[c].imageView ? formats[c] : VK_FORMAT_UNDEFINED;
         if (!colors[c].imageView) continue;
         loads[c] = uint32_t(colors[c].loadOp) + 1;
+        if (colors[c].imageLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) layout_mask |= 1u << c;
         clears[n] = colors[c].clearValue;
         fk.views[n++] = colors[c].imageView;
     }
@@ -133,11 +145,13 @@ void begin_render_pass(VkCommandBuffer cb, uint32_t count, const VkFormat* forma
     if (depth_format != VK_FORMAT_UNDEFINED) {
         loads[8] = depth.imageView ? uint32_t(depth.loadOp) + 1 : 0;
         loads[9] = stencil.imageView ? uint32_t(stencil.loadOp) + 1 : 0;
+        VkImageLayout dlay = depth.imageView ? depth.imageLayout : stencil.imageLayout;
+        if (dlay == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) layout_mask |= 1u << 8;
         clears[n].depthStencil = {depth.clearValue.depthStencil.depth, stencil.clearValue.depthStencil.stencil};
         fk.views[n++] = dview;
     }
-    VkRenderPass rp = pass_for(count, fmt, depth_format, loads);
-    fk.pass = pass_for(count, fmt, depth_format, nullptr);
+    VkRenderPass rp = pass_for(count, fmt, depth_format, loads, layout_mask);
+    fk.pass = pass_for(count, fmt, depth_format, nullptr, layout_mask);
     fk.count = n, fk.width = extent.width, fk.height = extent.height;
     VkFramebuffer& fb = g_framebuffers[fk];
     if (!fb) {

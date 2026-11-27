@@ -20,6 +20,7 @@ enum : uint32_t {
     OpTypeVector = 23, OpTypeMatrix = 24, OpTypeImage = 25, OpTypeSampler = 26, OpTypeSampledImage = 27,
     OpTypeArray = 28, OpTypeRuntimeArray = 29, OpTypeStruct = 30, OpTypePointer = 32, OpConstant = 43,
     OpVariable = 59, OpDecorate = 71, OpMemberDecorate = 72,
+    OpDemoteToHelperInvocation = 238, OpKill = 252, OpTerminateInvocation = 4416,
 };
 enum : uint32_t {
     DecBlock = 2, DecBufferBlock = 3, DecBuiltIn = 11, DecLocation = 30, DecComponent = 31, DecBinding = 33,
@@ -290,6 +291,11 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
             break;
         case OpVariable:
             if (n >= 3) vars.push_back({w[1], w[0], w[2]});
+            break;
+        case OpKill:
+        case OpDemoteToHelperInvocation:
+        case OpTerminateInvocation:
+            out.has_kill = true;
             break;
         }
         i += wc;

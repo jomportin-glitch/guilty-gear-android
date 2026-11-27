@@ -30,6 +30,11 @@ namespace nx::nvn {
 
 using namespace nx::vk;
 
+namespace replay {
+void dedup_live_log(uint64_t frames);
+void draw_live_pass_log(uint64_t frames);
+}  // namespace replay
+
 
 namespace {
 
@@ -561,6 +566,8 @@ bool begin(bool replay = false) {
 // drain, image frees, write-backs), and gpu_present as a whole; bytes through the upload buffer.
 struct Timing {
     uint64_t submits = 0, replay_ns = 0, encode_ns = 0, fence_ns = 0, submit_ns = 0, present_ns = 0, upload_bytes = 0;
+    uint64_t other_scope_ns = 0, other_begin_ns = 0, other_sync_ns = 0, other_preup_ns = 0;
+    uint64_t pres_sem_ns = 0, pres_acq_ns = 0, pres_rec_ns = 0, pres_q_ns = 0;
 } g_timing;
 
 void end_and_wait(VkSemaphore wait, VkSemaphore signal) {
@@ -604,19 +611,40 @@ void log_timing(uint64_t frames) {
         (unsigned long long)frames, fps, double(t.submits) / double(frames), ms(t.replay_ns), ms(t.encode_ns),
         ms(t.fence_ns), ms(t.submit_ns > known ? t.submit_ns - known : 0), ms(t.present_ns),
         double(t.upload_bytes) / 1e6 / double(frames));
+    log("nvn/vk: sub-timings (ms/frame): other[scope %.2f begin %.2f sync %.2f preup %.2f] present[sem %.2f acq %.2f rec %.2f qpres %.2f] idle %.2f",
+        ms(t.other_scope_ns), ms(t.other_begin_ns), ms(t.other_sync_ns), ms(t.other_preup_ns),
+        ms(t.pres_sem_ns), ms(t.pres_acq_ns), ms(t.pres_rec_ns), ms(t.pres_q_ns), ms(worker_take_idle_ns()));
+    replay::dedup_live_log(frames);
+    replay::draw_live_pass_log(frames);
     frame_log(frames);
     write_back_log(frames);
     creation_log(frames);  // pipelines and ASTC decodes of the window; saves the pipeline cache now and then
     g_timing = {};
 }
 
-// gpu_present's time, whatever way it returns.
+// gpu_present's time, whatever way it returns, plus per-drawn-frame EMA so NX_FRAMESKIP locks 60.0 logic Hz
+// instead of greedily drawing 2 heavy (>23.5 ms) frames back-to-back and dropping logic speed to ~53 Hz.
+uint64_t g_frame_submit_ns = 0;
+std::atomic<uint64_t> g_drawn_frame_ema_ns{0};
+
 struct PresentTimer {
     uint64_t t0 = plat::monotonic_ns();
-    ~PresentTimer() { g_timing.present_ns += plat::monotonic_ns() - t0; }
+    ~PresentTimer() {
+        uint64_t pns = plat::monotonic_ns() - t0;
+        g_timing.present_ns += pns;
+        uint64_t total = g_frame_submit_ns + pns;
+        g_frame_submit_ns = 0;
+        if (total > 0 && total < 200'000'000ull) {
+            uint64_t prev = g_drawn_frame_ema_ns.load(std::memory_order_relaxed);
+            uint64_t ema = prev ? (prev * 3 + total) / 4 : total;
+            g_drawn_frame_ema_ns.store(ema, std::memory_order_relaxed);
+        }
+    }
 };
 
 }  // namespace
+
+uint64_t drawn_frame_ema_ns() { return g_drawn_frame_ema_ns.load(std::memory_order_relaxed); }
 
 uint64_t draw_take_dump_request();          // nvn_draw.cpp
 
@@ -642,9 +670,32 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     } else if (pipelined()) {  // what the retired submits were the last to use (they free nothing themselves)
         free_retired_images(frame_completed());
     }
+    const uint64_t t_after_scope = plat::monotonic_ns();
+    g_timing.other_scope_ns += t_after_scope - t_in;
     if (!begin(true)) return;
     draw_begin_submit();
+    const uint64_t t_after_begin = plat::monotonic_ns();
+    g_timing.other_begin_ns += t_after_begin - t_after_scope;
+    // Only batch-sync all persistent GPU compute buffers before submits that actually record graphics draws (avoiding
+    // 3x wasted full-memcmp passes on empty & frameskipped submits; compute dispatches lazily sync their own regions).
+    if (!render_skipped()) {
+        bool has_draws = false;
+        for (const auto& l : lists) {
+            for (const Cmd& c : l->cmds) {
+                if (c.op == Cmd::DrawArrays || c.op == Cmd::DrawElements || c.op == Cmd::CallList) {
+                    has_draws = true;
+                    break;
+                }
+            }
+            if (has_draws) break;
+        }
+        if (has_draws) replay::written_sync_all(g_cb);
+    }
+    const uint64_t t_after_sync = plat::monotonic_ns();
+    g_timing.other_sync_ns += t_after_sync - t_after_begin;
     preupload_flushed_textures(g_cb);
+    const uint64_t t_after_preup = plat::monotonic_ns();
+    g_timing.other_preup_ns += t_after_preup - t_after_sync;
     gpu_profile_begin(g_cb);
     zero_draws_begin_submit(g_cb);
     occlusion_begin_submit(g_cb);
@@ -679,7 +730,9 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     debug_dump_requested(draw_take_dump_request());  // reads back in a submit of its own, which it waits for
     const FrameTimes f2 = frame_times();
     g_timing.encode_ns += f2.encode_ns - f_in.encode_ns, g_timing.fence_ns += f2.fence_ns - f_in.fence_ns;
-    g_timing.submit_ns += plat::monotonic_ns() - t_in;
+    const uint64_t sub_dt = plat::monotonic_ns() - t_in;
+    g_timing.submit_ns += sub_dt;
+    if (!render_skipped()) g_frame_submit_ns += sub_dt;
 }
 
 // Headless: the presented texture is only counted, logged and dumped (no swapchain). Nothing is submitted unless a
@@ -745,24 +798,37 @@ void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
         if (sc_log++ < 5) log("gpu_present: make_swapchain failed!");
         return;
     }
+    GpuImage* src = image_of(texture);
+    uint32_t src_w = src ? src->width : 0, src_h = src ? src->height : 0;
+    if (crop && crop[2] > 0 && crop[3] > 0 && src && crop[0] + crop[2] <= int32_t(src->width) &&
+        crop[1] + crop[3] <= int32_t(src->height)) {
+        src_w = uint32_t(crop[2]);
+        src_h = uint32_t(crop[3]);
+    }
     const int want_hist = plat::rewind_buffer_frames();
+    const int want_qual = plat::rewind_buffer_quality();
     const int cur_hist = present_history_capacity();
-    if (want_hist != cur_hist) {
+    const int cur_qual = present_history_quality();
+    if (!is_paused_redraw && (want_hist != cur_hist || (want_hist > 0 && want_qual != cur_qual))) {
         if (cur_hist > 0) {
             if (async_gpu()) frame_wait_all();
             p_vkDeviceWaitIdle(g_device);
         }
-        present_history_sync(want_hist);
+        present_history_sync(want_hist, want_qual, src_w, src_h);
     }
     uint32_t index = 0;
+    const uint64_t tp0 = plat::monotonic_ns();
     VkSemaphore acquired = async_gpu() ? frame_acquire_semaphore() : g_acquired;
+    const uint64_t tp1 = plat::monotonic_ns();
+    g_timing.pres_sem_ns += tp1 - tp0;
     VkResult r = p_vkAcquireNextImageKHR(g_device, g_swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &index);
+    const uint64_t tp2 = plat::monotonic_ns();
+    g_timing.pres_acq_ns += tp2 - tp1;
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         make_swapchain();
         return;
     }
     if (!check(r, "vkAcquireNextImageKHR") || !begin()) return;
-    GpuImage* src = image_of(texture);
     GpuImage dst;
     dst.image = g_sc_images[index];
     dst.format = g_sc_format;
@@ -779,16 +845,27 @@ void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
     }
     GpuImage* show = src;
     const int32_t* show_crop = crop;
+    bool show_yuv = false;
     if (is_paused_redraw) {
-        int off = plat::frame_rewind_offset();
-        if (off > 0) {
-            if (GpuImage* h = present_history_image(off)) {
+        if (plat::instant_replay_active()) {
+            int off = plat::instant_replay_history_offset();
+            if (GpuImage* h = present_history_image_exact(off)) {
                 show = h;
                 show_crop = nullptr;
+                show_yuv = present_history_is_yuv();
+            }
+        } else {
+            int off = plat::frame_rewind_offset();
+            if (off > 0) {
+                if (GpuImage* h = present_history_image(off)) {
+                    show = h;
+                    show_crop = nullptr;
+                    show_yuv = present_history_is_yuv();
+                }
             }
         }
     }
-    bool drawn = show && present_pass_record(g_cb, *show, show_crop, index, is_paused_redraw);  // nvn_present.cpp: leaves dst PRESENT_SRC
+    bool drawn = show && present_pass_record(g_cb, *show, show_crop, index, is_paused_redraw, show_yuv);  // nvn_present.cpp: leaves dst PRESENT_SRC
     if (show && !drawn) transition(g_cb, *show, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     if (show && !drawn) {
@@ -824,6 +901,8 @@ void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
         end_and_wait(acquired, rendered);
     if (dump) frame_dump_write(*src, presents);
     if (due) debug_dump_textures(presents);
+    const uint64_t tp3 = plat::monotonic_ns();
+    g_timing.pres_rec_ns += tp3 - tp2;
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
     pi.pWaitSemaphores = &rendered;
@@ -831,6 +910,7 @@ void gpu_present(uint64_t texture, const int32_t* crop, bool is_paused_redraw) {
     pi.pSwapchains = &g_swapchain;
     pi.pImageIndices = &index;
     r = p_vkQueuePresentKHR(g_queue, &pi);
+    g_timing.pres_q_ns += plat::monotonic_ns() - tp3;
     plat::frame_presented();  // cores, CPU time, present intervals (frame_stats.cpp)
     // SUBOPTIMAL re-makes the swapchain only when the surface size changed: Android returns it for every present when
     // the swapchain's transform is not the display's (a Galaxy S23 did for Hades), a rebuild per frame.

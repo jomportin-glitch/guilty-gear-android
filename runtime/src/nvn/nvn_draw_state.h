@@ -7,6 +7,11 @@
 
 #include "nvn_pipeline.h"
 
+namespace nx {
+extern std::atomic<uint32_t> g_movie_video_width;
+extern std::atomic<uint32_t> g_movie_video_height;
+}  // namespace nx
+
 namespace nx::nvn::replay {
 
 constexpr int kStages = 6;  // NVN shader stages: 0 vertex, 1 fragment, 2 geometry, 3/4 tessellation, 5 compute
@@ -55,6 +60,7 @@ struct Stats {
 
 extern State g_state;
 extern Stats g_stats;
+extern uint64_t g_pipe_state_gen;  // bumped whenever pipeline-affecting state changes in g_state
 
 const uint8_t* guest_bytes(uint64_t gpu);
 uint32_t handle_texture(uint64_t handle, uint32_t* sampler);
@@ -100,13 +106,20 @@ void cache_log();
 void dedup_reset();                                     // at each submit
 void dedup_invalidate(const uint8_t* p, uint64_t size);  // guest bytes written during the replay
 void dedup_log();
+void dedup_live_log(uint64_t frames);
+void draw_live_pass_log(uint64_t frames);
 // nvn_written.cpp: compute results within a submit (docs/nvn/GLITCH-PLAN.md G5), one copy per written guest range.
 bool written_separate();  // NX_COMPUTE_SEPARATE=1: a copy per binding, as before
 bool written_gpu_resident();  // NX_GPU_COMPUTE_BUFFERS=1: keep compute buffers GPU-resident across submits
+bool written_owns_buffer(VkBuffer buf);  // true if `buf` is a live persistent GPU-resident compute region
+void written_sync_all(VkCommandBuffer cb);  // batch-sync CPU guest writes to persistent compute buffers at submit start
+void forget_buffer_views(VkBuffer buf, bool immediate = false);  // nvn_sets.cpp: drop cached VkBufferViews for `buf`
+void handles_invalidate();  // nvn_sets.cpp: clear cached handle views when an image is freed
 // A dispatch's storage binding it writes: the range's copy (made, reused or merged), kAlign aligned.
 Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded);
 // Bytes read by later work: the written copy when [p, p + size) meets one (may end the render pass), else false.
-bool written_read(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, Upload& out);
+bool written_read(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, Upload& out,
+                  uint64_t max_safe_size = 0);
 Upload read_upload(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align);  // or dedup
 bool written_overlaps(const uint8_t* p, uint64_t size);
 // A draw's storage binding over a written region (it may write the copy): counted as written_bind calls are, so a
@@ -157,18 +170,32 @@ Upload zero_stream();  // 64 zero bytes for vertex binding 15
 bool draw_inputs_shared(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const Cmd& c, DrawInputs& in);
 std::vector<WriteBack>& separate_write_backs();  // NX_COMPUTE_SEPARATE=1: a write-back per binding
 void sets_begin_submit();
+void sets_invalidate_persistent();
 void sets_log();
 uint64_t compute_max_written_bytes(const ShaderInfo* cs);  // nvn_sets.cpp
 uint64_t wb_max_bytes();                                   // nvn_written.cpp
 // nvn_draw.cpp: `img` is a target of the open pass that a draw or clear of the pass wrote.
 bool pass_wrote(const GpuImage* img);
-// Targets that must never be skipped during NX_FRAMESKIP: brand-new targets never rendered yet, 3D LUTs
-// (e.g. UE4's 32x32x32 color-grading LUT rendered once at stage load), cubemaps, and tiny <=64x64 state/exposure
-// targets. Skipping a one-time LUT/init pass on a frameskipped tick leaves the 3D scene permanently black.
+// Targets that must never be skipped during NX_FRAMESKIP: brand-new targets never rendered yet (including first-time
+// 3D LUTs rendered once at stage load), cubemaps, tiny <=64x64 2D state/exposure targets, and active movie NV12->RGBA
+// conversion targets (so 30 fps video updates that land on skipped 60 Hz ticks aren't dropped while drawn ticks show
+// stale frames). Already-rendered 3D targets (e.g. per-frame 32-slice color-grading LUTs on character select) are
+// skipped on frameskipped ticks so they don't emit 64+ wasted Vulkan render passes per skipped frame.
 inline bool target_must_not_skip(const GpuImage* img) {
-    return img && (!img->rendered || img->view_type == VK_IMAGE_VIEW_TYPE_3D ||
-                   img->view_type == VK_IMAGE_VIEW_TYPE_CUBE || img->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ||
-                   (img->width <= 64 && img->height <= 64));
+    if (!img) return false;
+    if (!img->rendered || img->view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+        img->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ||
+        (img->view_type != VK_IMAGE_VIEW_TYPE_3D && img->width <= 64 && img->height <= 64))
+        return true;
+    if (img->view_type == VK_IMAGE_VIEW_TYPE_2D &&
+        (img->nvn_format == 0x9c || img->nvn_format == 0x9a || img->nvn_format == 0x25 || img->nvn_format == 0x38)) {
+        const uint32_t mw = nx::g_movie_video_width.load(std::memory_order_relaxed);
+        const uint32_t mh = nx::g_movie_video_height.load(std::memory_order_relaxed);
+        // Only exempt sub-720p PiP/preview video targets (e.g. 640x360 Command List previews); never match
+        // 1280x720+ main scene/UI targets when a 720p background video (BGmovie_Full.mp4) is active.
+        if (mw && mh && mw < 1280 && mh < 720 && img->width == mw && img->height == mh) return true;
+    }
+    return false;
 }
 void written_cpu_write(VkCommandBuffer cb, const uint8_t* p, uint64_t size);  // replay-time guest writes
 std::vector<WriteBack> written_take();                         // one write-back per range, at the end of the submit

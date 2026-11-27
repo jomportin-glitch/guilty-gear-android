@@ -278,6 +278,12 @@ struct SamplerSlot {
 };
 void note_sampler_change(uint64_t pool, uint32_t id, const SamplerSlot& before);  // objects_lock held exclusively
 bool sampler_entry_at(uint64_t pool, uint32_t id, uint64_t mark, SamplerSlot& out);
+// Fine-grained generations bumped in ReplayScope only for the texture/sampler slots that actually changed between
+// submits, letting nvn_sets keep its handle cache warm across submits instead of wiping it twice every frame.
+uint64_t handle_cache_epoch();
+uint64_t handle_cache_tid_gen(uint32_t tid);
+uint64_t handle_cache_sid_gen(uint32_t sid);
+uint64_t handle_cache_tex_gen(uint64_t texture);
 
 // NVNformat -> VkFormat, and whether it is color (0), depth (1), stencil (2) or both (3) (nvn_format.cpp).
 VkFormat vk_format(uint32_t format);
@@ -403,8 +409,13 @@ void worker_wait(uint64_t serial);
 // draws are dropped (nvn_draw.cpp) and it is not presented, while copies, clears and fences go on as usual, so the
 // game's logic (one step per nvnQueuePresentTexture) keeps its pace on a device too slow to draw every frame.
 bool render_skipped();
+bool is_window_texture(uint64_t texture);
+uint64_t replay_frame_index();
+void notify_frameskip_parity_starved(uint32_t w, uint32_t h, uint32_t fmt, uint64_t rf);
+void refresh_frameskip_parity_alt();
 uint64_t worker_last();
 void worker_finish();
+uint64_t worker_take_idle_ns();
 // guest NVNtexture* of a window texture; crop: the part shown (x, y, w, h; w 0: all), scaled to the window.
 void gpu_present(uint64_t texture, const int32_t* crop = nullptr, bool is_paused_redraw = false);
 // With NX_ASYNC_GPU submits run while the game goes on (nvn_frames.cpp): the serial of the last one, and a wait until

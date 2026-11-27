@@ -94,7 +94,8 @@ GpuImage* fill_target(VkCommandBuffer cb, uint64_t texture) {
 }
 
 void sampled_layout(VkCommandBuffer cb, GpuImage& img) {
-    transition(cb, img, img.rendered ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    const bool keep_general = img.rendered && !use_optimal_layout(img);
+    transition(cb, img, keep_general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
 bool compressed(VkFormat f) {
